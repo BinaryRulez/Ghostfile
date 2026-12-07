@@ -22,7 +22,10 @@ test.before(async () => {
   fs.copyFileSync(path.join(__dirname, '..', 'php', 'api.php'), path.join(dir, 'api.php'));
   fs.writeFileSync(path.join(dir, 'config.php'), "<?php return ['rooms_per_hour_per_ip' => 6, 'ice_servers' => []];\n");
   const port = 20000 + Math.floor(Math.random() * 20000);
-  php = spawn('php', ['-S', `127.0.0.1:${port}`, '-t', dir], { stdio: 'ignore' });
+  php = spawn('php', ['-S', `127.0.0.1:${port}`, '-t', dir], {
+    stdio: 'ignore',
+    env: { ...process.env, PHP_CLI_SERVER_WORKERS: '8' }, // concurrent requests, like a real host
+  });
   base = `http://127.0.0.1:${port}/`;
   for (let i = 0; i < 50; i++) {
     try { if ((await fetch(`${base}api.php?action=config`)).ok) return; } catch { /* starting */ }
@@ -124,6 +127,19 @@ test('owner moderation', opts, async () => {
   assert.equal(r.data.code, 'room_closed');
   r = await call('join', { roomId, nick: 'x' });
   assert.equal(r.data.code, 'room_closed');
+});
+
+test('concurrent requests never lose updates nor lose the room', opts, async () => {
+  const { roomId } = await createRoom();
+  const peers = [];
+  for (let i = 0; i < 12; i++) peers.push(await join(roomId, { nick: `P${i}` }));
+  // Everyone announces and polls at the same time, several rounds.
+  for (let round = 0; round < 5; round++) {
+    const results = await Promise.all(peers.map((p, i) => sync(p, [{ type: 'announce', fileId: `f${round}x${i}`, name: 'a.bin', size: 1 }])));
+    for (const r of results) assert.equal(r.status, 200, JSON.stringify(r.data));
+  }
+  const late = await join(roomId);
+  assert.equal(late.welcome.files.length, 60);
 });
 
 test('validation, unknown rooms, private data, rate limit', opts, async () => {

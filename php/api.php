@@ -7,9 +7,12 @@
  * same as the Node WebSocket server's. File contents never go through here:
  * only room state and the WebRTC handshake.
  *
- * State lives in ./data, one file per room, locked with flock(). Files are
- * named *.php and start with an exit() line, so they cannot be downloaded even
- * if the web server ignores .htaccess.
+ * State lives in ./data, one file per room. Shared hosting often stores files
+ * on network storage where flock() does nothing, so a room is locked with an
+ * atomic mkdir() and saved by writing a temporary file then renaming it over
+ * the old one: readers never see a half-written room. Files are named *.php
+ * and start with an exit() line, so they cannot be downloaded even if the web
+ * server ignores .htaccess.
  *
  * Works with PHP 7.4 and later. Optional settings go in config.php (see
  * config.example.php).
@@ -88,46 +91,79 @@ function gf_room_path(string $roomId): string
     return gf_dir('rooms') . '/' . $roomId . '.php';
 }
 
-function gf_read_locked($fh): ?array
+function gf_load(string $path): ?array
 {
-    rewind($fh);
-    $raw = stream_get_contents($fh);
-    if ($raw === false || $raw === '') return null;
-    $json = substr($raw, strlen(GF_GUARD));
-    $data = json_decode($json, true);
+    $raw = @file_get_contents($path);
+    if ($raw === false || strlen($raw) <= strlen(GF_GUARD)) return null;
+    $data = json_decode(substr($raw, strlen(GF_GUARD)), true);
     return is_array($data) ? $data : null;
 }
 
-function gf_write_locked($fh, array $data): void
+function gf_save(string $path, array $data): bool
 {
-    $json = json_encode($data, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
-    rewind($fh);
-    ftruncate($fh, 0);
-    fwrite($fh, GF_GUARD . $json);
-    fflush($fh);
+    $json = json_encode($data, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE);
+    if ($json === false) return false;
+    $tmp = $path . '.' . bin2hex(random_bytes(6)) . '.tmp.php';
+    if (@file_put_contents($tmp, GF_GUARD . $json) === false) return false;
+    if (!@rename($tmp, $path)) {
+        @unlink($tmp);
+        return false;
+    }
+    return true;
+}
+
+/** Takes the lock of $path (a directory next to it). Returns its name, or null after 5 s. */
+function gf_lock(string $path): ?string
+{
+    $lock = $path . '.lock';
+    $start = microtime(true);
+    while (!@mkdir($lock, 0700)) {
+        clearstatcache(true, $lock);
+        $since = @filemtime($lock);
+        if ($since && time() - $since > 10) { // left behind by a crashed request
+            @rmdir($lock);
+            continue;
+        }
+        if (microtime(true) - $start > 5) return null;
+        usleep(15000);
+    }
+    return $lock;
+}
+
+function gf_unlock(string $lock): void
+{
+    @rmdir($lock);
+}
+
+function gf_busy(): void
+{
+    gf_reply(503, gf_error('busy', 'The server is busy, try again.'));
 }
 
 /**
- * Opens a room file under an exclusive lock and runs $fn(&$room).
- * $fn returns [$result, $dirty]; the room is saved when $dirty is true.
- * Returns null when the room does not exist.
+ * Locks a room and runs $fn(&$room), which returns [$result, $dirty]; the room
+ * is saved when $dirty is true. Returns null when the room does not exist.
  */
 function gf_with_room(string $roomId, callable $fn)
 {
     $path = gf_room_path($roomId);
     if (!is_file($path)) return null;
-    $fh = @fopen($path, 'c+');
-    if (!$fh) return null;
-    flock($fh, LOCK_EX);
+    $lock = gf_lock($path);
+    if ($lock === null) gf_busy();
     try {
-        $room = gf_read_locked($fh);
-        if ($room === null) return null;
+        $room = gf_load($path);
+        if ($room === null) {
+            usleep(50000);
+            clearstatcache(true, $path);
+            if (!is_file($path)) return null;
+            $room = gf_load($path);
+            if ($room === null) gf_busy();
+        }
         [$result, $dirty] = $fn($room);
-        if ($dirty) gf_write_locked($fh, $room);
+        if ($dirty && !gf_save($path, $room)) gf_busy();
         return $result;
     } finally {
-        flock($fh, LOCK_UN);
-        fclose($fh);
+        gf_unlock($lock);
     }
 }
 
@@ -140,9 +176,9 @@ function gf_rate_limit_room_creation(): bool
 {
     global $GF;
     $path = gf_dir('limits') . '/rooms.php';
-    $fh = fopen($path, 'c+');
-    flock($fh, LOCK_EX);
-    $data = gf_read_locked($fh) ?? [];
+    $lock = gf_lock($path);
+    if ($lock === null) gf_busy();
+    $data = gf_load($path) ?? [];
     $now = time();
     foreach ($data as $key => $stamps) {
         $data[$key] = array_values(array_filter($stamps, function ($t) use ($now) { return $t > $now - 3600; }));
@@ -155,9 +191,8 @@ function gf_rate_limit_room_creation(): bool
         $recent[] = $now;
         $data[$key] = $recent;
     }
-    gf_write_locked($fh, $data);
-    flock($fh, LOCK_UN);
-    fclose($fh);
+    gf_save($path, $data);
+    gf_unlock($lock);
     return $allowed;
 }
 
@@ -165,14 +200,20 @@ function gf_garbage_collect(): void
 {
     global $GF;
     $now = time();
-    foreach (glob(gf_dir('rooms') . '/*.php') ?: [] as $path) {
+    $dir = gf_dir('rooms');
+    foreach (glob($dir . '/*.tmp.php') ?: [] as $path) {
+        if ($now - (int)@filemtime($path) > 600) @unlink($path); // left by a crashed request
+    }
+    foreach (glob($dir . '/*.lock', GLOB_ONLYDIR) ?: [] as $path) {
+        if ($now - (int)@filemtime($path) > 600) @rmdir($path);
+    }
+    foreach (glob($dir . '/*.php') ?: [] as $path) {
+        if (substr($path, -8) === '.tmp.php') continue;
         $age = $now - (int)@filemtime($path);
         if ($age < $GF['empty_room_ttl'] + $GF['peer_timeout']) continue;
         // Untouched for 24 h: nobody polled it, so it has been empty that long.
         // Closed rooms are kept a little longer so their link says "closed".
-        $fh = @fopen($path, 'r');
-        $room = $fh ? gf_read_locked($fh) : null;
-        if ($fh) fclose($fh);
+        $room = gf_load($path);
         if ($room && !empty($room['closed']) && $age < $GF['closed_room_ttl']) continue;
         @unlink($path);
     }
@@ -418,12 +459,7 @@ switch ($action) {
             'bans' => [],
             'kicked' => [],
         ];
-        $fh = fopen($path, 'x');
-        if (!$fh) gf_reply(500, gf_error('storage', 'Cannot write the room.'));
-        flock($fh, LOCK_EX);
-        gf_write_locked($fh, $room);
-        flock($fh, LOCK_UN);
-        fclose($fh);
+        if (!gf_save($path, $room)) gf_reply(500, gf_error('storage', 'Cannot write the room. Check that data/ is writable.'));
         gf_reply(201, ['roomId' => $roomId, 'ownerToken' => $ownerToken]);
     }
 

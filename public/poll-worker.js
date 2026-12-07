@@ -27,6 +27,8 @@ let inFlight = false;
 let fastUntil = 0;
 let failures = 0;
 let stopped = false;
+let joinedOnce = false;
+let notFound = 0; // "room not found" answers in a row, after we were in the room
 
 self.onmessage = (e) => {
   const m = e.data;
@@ -67,6 +69,9 @@ function deliver(messages) {
 }
 
 function fatalError(data) {
+  // Once in the room, a "not found" is believed only if it repeats: a busy
+  // shared host can answer one by mistake while the room is being saved.
+  if (data && data.code === 'room_not_found' && joinedOnce && ++notFound < 4) return false;
   if (data && data.type === 'error' && FATAL.includes(data.code)) {
     deliver([data]);
     stop();
@@ -89,6 +94,8 @@ async function join() {
       peerId = welcome.peerId;
       secret = data.secret;
       failures = 0;
+      joinedOnce = true;
+      notFound = 0;
       self.postMessage({ type: 'joined', peerId, secret });
       self.postMessage({ type: 'online' });
       deliver(data.messages);
@@ -112,6 +119,7 @@ async function sync() {
     if (status === 200 && data) {
       if (failures) self.postMessage({ type: 'online' });
       failures = 0;
+      notFound = 0;
       deliver(data.messages);
     } else if (status === 409) {
       // The server forgot us (tab asleep too long): join again; the page re-announces its files.

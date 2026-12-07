@@ -405,6 +405,10 @@
     player.tracksLoading = true;
     scheduleRender();
     try {
+      player.videoCodec = window.GhostMedia.videoCodecLabel(await source.info());
+      if (player.error && video.error) video.onerror(); // refresh the message with the codec
+    } catch { /* not readable as MKV */ }
+    try {
       const controller = await window.GhostMedia.attach(video, source, () => scheduleRender());
       if (state.player !== player) { if (controller) controller.destroy(); return; }
       player.media = controller;
@@ -448,7 +452,14 @@
     const video = freshVideo();
     video.onerror = () => {
       if (state.player !== player || !video.getAttribute('src')) return;
-      player.error = t('video_unsupported');
+      const code = video.error ? video.error.code : 0;
+      if (code === 3 || code === 4) {
+        player.error = player.videoCodec
+          ? t('video_codec_unsupported', { codec: player.videoCodec })
+          : t('video_unsupported');
+      } else {
+        player.error = t('video_load_failed');
+      }
       scheduleRender();
     };
 

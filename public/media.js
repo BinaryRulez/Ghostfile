@@ -93,8 +93,30 @@
   /** Track list and packets asked to the sender over the stream's data channel. */
   class RemoteMedia {
     constructor(streamReceiver) { this.stream = streamReceiver; }
-    info() { return this.stream.media({ op: 'info' }); }
+    info() {
+      if (!this.infoPromise) this.infoPromise = this.stream.media({ op: 'info' });
+      return this.infoPromise;
+    }
     window(from, to, tracks) { return this.stream.media({ op: 'window', from, to, tracks }); }
+  }
+
+  const VIDEO_CODECS = [
+    ['V_MPEGH/ISO/HEVC', 'HEVC (H.265, x265)'],
+    ['V_MPEG4/ISO/AVC', 'H.264'],
+    ['V_AV1', 'AV1'],
+    ['V_VP9', 'VP9'],
+    ['V_VP8', 'VP8'],
+    ['V_MPEG4/', 'MPEG-4 (DivX/Xvid)'],
+    ['V_MPEG2', 'MPEG-2'],
+    ['V_MS/VFW', 'AVI (VFW)'],
+  ];
+
+  /** "HEVC (H.265, x265)" for the first video track of an MKV's info, or ''. */
+  function videoCodecLabel(info) {
+    const v = info && info.tracks.find((tr) => tr.type === 'video');
+    if (!v) return '';
+    const found = VIDEO_CODECS.find(([prefix]) => v.codecId.startsWith(prefix));
+    return found ? found[1] : v.codecId;
   }
 
   // ------------------------------------------------------------ decoders
@@ -227,10 +249,14 @@
     }
   }
 
-  async function createDecoder(track) {
+  // The browser's own decoder for the usual web codecs; FFmpeg for AC-3, E-AC-3,
+  // DTS and TrueHD, even where the browser claims support (Chrome on macOS
+  // accepts AC-3 in WebCodecs but does not always decode it).
+  async function createDecoder(track, forceWasm) {
     const codec = audioCodec(track.codecId);
     if (!codec) throw new Error('unsupported_codec');
-    const decoder = (await WebCodecsDecoder.supports(track, codec)) ? new WebCodecsDecoder(track, codec) : new WasmDecoder(track, codec);
+    const useWebCodecs = !forceWasm && codec.native && (await WebCodecsDecoder.supports(track, codec));
+    const decoder = useWebCodecs ? new WebCodecsDecoder(track, codec) : new WasmDecoder(track, codec);
     await decoder.open();
     return decoder;
   }
@@ -342,7 +368,18 @@
           this.emptyWindows++;
         } else {
           this.emptyWindows = 0;
-          const decoded = await this.decoder.decode(packets);
+          let decoded = null;
+          try {
+            decoded = await this.decoder.decode(packets);
+            if (!decoded && this.decoder.kind === 'webcodecs') throw new Error('no_output');
+          } catch (err) {
+            if (this.decoder.kind !== 'webcodecs') throw err;
+            // The browser's decoder failed: switch to FFmpeg for this track.
+            this.decoder.close();
+            this.decoder = await createDecoder(this.track, true);
+            if (generation !== this.generation) return;
+            decoded = await this.decoder.decode(packets);
+          }
           if (generation !== this.generation) return;
           if (decoded) this.addSegments(packets[0].time, decoded);
         }
@@ -587,5 +624,5 @@
     return controller;
   }
 
-  window.GhostMedia = { attach, audioContext, LocalMedia, RemoteMedia, audioLabel, subtitleLabel, isTextSubtitle };
+  window.GhostMedia = { videoCodecLabel, attach, audioContext, LocalMedia, RemoteMedia, audioLabel, subtitleLabel, isTextSubtitle };
 })();

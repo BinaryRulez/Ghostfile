@@ -2,6 +2,12 @@
 
 All notable changes to Ghostfile are listed here. Versions follow [Semantic Versioning](https://semver.org/).
 
+## [1.3.1] - 2026-12-07
+
+- **PHP hosting: rooms no longer "disappear".** On shared hosting (OVH…) file locks can be ignored by the network storage, so a request could read a room while another was rewriting it, and the page then said the room did not exist. Rooms are now locked with an atomic folder and saved with write-then-rename, and the page only believes "room not found" if it repeats.
+- AC-3, E-AC-3, DTS and TrueHD always use the bundled FFmpeg decoder (Chrome on macOS claims AC-3 support but does not always decode it); if the browser's own decoder fails on another codec, the player switches to FFmpeg.
+- Clearer message when the browser cannot decode the video itself, naming the codec (for example HEVC/x265, which needs hardware support on some computers).
+
 ## [1.3.0] - 2026-12-07
 
 - **Sound for every MKV.** AC-3, E-AC-3 (Dolby Digital Plus, Atmos core), DTS and TrueHD tracks, which browsers cannot play, are decoded in the page by FFmpeg's decoders compiled to WebAssembly (`vendor/ghost-audio.*`, about 1.1 MB, LGPL, loaded only when needed). Other codecs use the browser's own decoder (WebCodecs).

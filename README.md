@@ -20,6 +20,7 @@ It runs on **basic PHP shared hosting** (drop a folder by FTP, no database) or a
 - **Keep your tab open.** A file can only be downloaded while the person who dropped it is still in the room. Closing or reloading the tab removes their files from the list.
 - **No relay.** Ghostfile has no TURN relay, so it uses no bandwidth for files. When both people are behind strict firewalls (some corporate or mobile networks), the direct connection fails and the page says so. Trying from another network, such as a phone hotspot, usually works.
 - **Big files.** Chrome and Edge ask where to save and write straight to disk, with no size limit. Firefox and Safari build the file in memory before saving it, so the page warns above 2 GB.
+- **MKV films**: the player lists the audio tracks (VF, VO…) and subtitles of MKV files and lets you switch. Sound in AC-3, E-AC-3 (Dolby Digital Plus), DTS or TrueHD, which browsers cannot play, is decoded in the page by FFmpeg compiled to WebAssembly (`vendor/ghost-audio.*`, about 1 MB, loaded only when needed). Only the chosen audio track travels, a few seconds ahead of the picture. Text subtitles (SRT, ASS/SSA, WebVTT) are supported; image subtitles (PGS, VobSub) are not yet.
 - **Videos** stream through a small service worker (`sw.js`), which needs HTTPS (or `localhost`). Without it, the video is loaded whole before playing. Playable formats are the browser's own: MP4 (H.264) and WebM everywhere, MKV and MOV in some browsers.
 - **Speed** depends on the sender's upload bandwidth. A sender serves up to 3 downloads at once; the next ones wait their turn.
 - **Room owner** can remove any file, remove a person (that browser cannot come back for 24 hours) and close the room for everyone. Ownership is a secret token saved in the creator's browser.
@@ -147,6 +148,9 @@ Code layout:
 - `public/app.js`: the page (home, room, rendering). It asks `api.php` first and falls back to the Node server.
 - `public/poll-worker.js`: polling loop for the PHP backend, in a Web Worker.
 - `public/sw.js`: service worker that streams videos: it turns the player's range requests into requests to the sender.
+- `public/mkv.js`: Matroska reader (track list, packets of one track in a time window), run by the sender.
+- `public/media.js`: audio track choice, decoding (WebCodecs, or `audio-worker.js` with the WebAssembly decoder) kept in step with the picture, and subtitles.
+- `tools/decoder/`: builds `public/vendor/ghost-audio.*` from FFmpeg's audio decoders (LGPL) with Emscripten; the *Audio decoder* workflow runs it and commits the result.
 - `public/transfer.js`: WebRTC transfer (receiver, sender pool and queue).
 - `public/i18n.js`: English and French text.
 

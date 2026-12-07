@@ -171,7 +171,13 @@ function createServer(options = {}) {
     if (req.method !== 'GET' && req.method !== 'HEAD') {
       return sendJson(res, 405, { error: 'method_not_allowed' });
     }
-    if (pathname === '/' || /^\/s\/[A-Za-z0-9]{1,40}\/?$/.test(pathname)) {
+    const legacyRoom = pathname.match(/^\/s\/([A-Za-z0-9]{1,40})\/?$/);
+    if (legacyRoom) {
+      // Old /s/<id> links: rooms now live at /?s=<id>, like the PHP version.
+      res.writeHead(302, { Location: `/?s=${legacyRoom[1]}` });
+      return res.end();
+    }
+    if (pathname === '/' || pathname === '/index.html') {
       return serveFile(res, path.join(PUBLIC_DIR, 'index.html'));
     }
     const resolved = path.normalize(path.join(PUBLIC_DIR, pathname));

@@ -2,6 +2,14 @@
 
 All notable changes to Ghostfile are listed here. Versions follow [Semantic Versioning](https://semver.org/).
 
+## [1.1.0] - 2026-12-07
+
+- **Runs on plain PHP shared hosting** (for example OVH, 100 MB plans): `api.php` replaces the Node server, with HTTP polling instead of WebSocket and one locked file per room instead of memory. No database, no Node, no setup.
+- `Ghostfile-php.zip` attached to each release: unzip and upload the `Ghostfile` folder by FTP.
+- Works from a subfolder (`example.com/Ghostfile/`): all paths are relative. Room links are now `?s=<id>`; old `/s/<id>` links redirect on the Node server.
+- The page finds its backend by itself (PHP or Node).
+- Polling runs in a Web Worker so a sender's tab in the background keeps answering download requests.
+
 ## [1.0.0] - 2026-12-07
 
 First release.

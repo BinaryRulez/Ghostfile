@@ -74,6 +74,39 @@
     show('fatal');
     state.stopped = true;
     if (state.ws) state.ws.close();
+    if (state.worker) state.worker.terminate();
+  }
+
+  // ------------------------------------------------------------ backend
+
+  // Two backends serve the same protocol: the Node server (WebSocket) and
+  // api.php for plain PHP hosting (HTTP polling). Paths are relative so the
+  // site works from a subfolder such as example.com/Ghostfile/.
+  let backendPromise = null;
+  function backend() {
+    if (!backendPromise) {
+      backendPromise = (async () => {
+        try {
+          const res = await fetch('api.php?action=config', { cache: 'no-store' });
+          if (res.ok) {
+            const config = await res.json();
+            if (config.backend === 'php') return { kind: 'php', iceServers: config.iceServers };
+          }
+        } catch { /* not the PHP backend */ }
+        try {
+          const res = await fetch('api/config', { cache: 'no-store' });
+          const config = await res.json();
+          return { kind: 'ws', iceServers: config.iceServers };
+        } catch {
+          return { kind: 'ws' };
+        }
+      })();
+    }
+    return backendPromise;
+  }
+
+  function roomUrl(roomId) {
+    return new URL(`./?s=${encodeURIComponent(roomId)}`, location.href).href;
   }
 
   // ------------------------------------------------------------ home
@@ -85,11 +118,12 @@
       button.disabled = true;
       $('home-error').hidden = true;
       try {
-        const res = await fetch('/api/rooms', { method: 'POST' });
+        const { kind } = await backend();
+        const res = await fetch(kind === 'php' ? 'api.php?action=create' : 'api/rooms', { method: 'POST' });
         if (!res.ok) throw new Error(res.status === 429 ? 'rate_limited' : 'generic');
         const { roomId, ownerToken } = await res.json();
         store.set(`ghostfile:owner:${roomId}`, ownerToken);
-        location.assign(`/s/${roomId}`);
+        location.assign(roomUrl(roomId));
       } catch (err) {
         $('home-error').textContent = t(err.message === 'rate_limited' ? 'error_rate_limited' : 'error_generic');
         $('home-error').hidden = false;
@@ -113,6 +147,9 @@
     iceServers: [{ urls: 'stun:stun.l.google.com:19302' }],
     retry: 0,
     stopped: false,
+    kind: 'ws',
+    worker: null,
+    pollAuth: null,
   };
 
   const senders = new SenderPool({
@@ -123,22 +160,51 @@
   });
 
   function wsSend(message) {
-    if (state.ws && state.ws.readyState === WebSocket.OPEN) state.ws.send(JSON.stringify(message));
+    if (state.worker) state.worker.postMessage({ type: 'send', msg: message });
+    else if (state.ws && state.ws.readyState === WebSocket.OPEN) state.ws.send(JSON.stringify(message));
+  }
+
+  function joinMessage() {
+    return {
+      type: 'join',
+      roomId: state.roomId,
+      nick: state.nick,
+      clientId: clientId(),
+      ownerToken: store.get(`ghostfile:owner:${state.roomId}`) || undefined,
+    };
   }
 
   function connect() {
-    const proto = location.protocol === 'https:' ? 'wss' : 'ws';
-    const ws = new WebSocket(`${proto}://${location.host}/ws`);
-    state.ws = ws;
-    ws.addEventListener('open', () => {
-      wsSend({
-        type: 'join',
-        roomId: state.roomId,
-        nick: state.nick,
-        clientId: clientId(),
-        ownerToken: store.get(`ghostfile:owner:${state.roomId}`) || undefined,
-      });
+    if (state.kind === 'php') connectPolling();
+    else connectWebSocket();
+  }
+
+  function connectPolling() {
+    const worker = new Worker('poll-worker.js');
+    state.worker = worker;
+    worker.onmessage = (e) => {
+      const m = e.data;
+      if (m.type === 'message') onServerMessage(m.msg);
+      else if (m.type === 'joined') state.pollAuth = { peerId: m.peerId, secret: m.secret };
+      else if (m.type === 'offline') setStatus(t('reconnecting'));
+      else if (m.type === 'online') setStatus(null);
+    };
+    worker.postMessage({ type: 'start', api: 'api.php', join: joinMessage() });
+    // Tell the server right away when the tab closes, so our files leave the list.
+    window.addEventListener('pagehide', () => {
+      if (!state.pollAuth || state.stopped) return;
+      const body = JSON.stringify({ roomId: state.roomId, ...state.pollAuth });
+      navigator.sendBeacon('api.php?action=leave', new Blob([body], { type: 'text/plain' }));
     });
+  }
+
+  function connectWebSocket() {
+    const wsUrl = new URL('ws', location.href);
+    wsUrl.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    wsUrl.search = '';
+    const ws = new WebSocket(wsUrl.href);
+    state.ws = ws;
+    ws.addEventListener('open', () => wsSend(joinMessage()));
     ws.addEventListener('message', (e) => {
       let msg;
       try { msg = JSON.parse(e.data); } catch { return; }
@@ -149,7 +215,7 @@
       if ([4000, 4003, 4004, 4008].includes(e.code)) return; // fatal, handled by the error message
       setStatus(t('reconnecting'));
       const delay = Math.min(10000, 500 * 2 ** state.retry++);
-      setTimeout(connect, delay);
+      setTimeout(connectWebSocket, delay);
     });
   }
 
@@ -290,7 +356,7 @@
   }
 
   function renderShare() {
-    $('room-link').value = `${location.origin}/s/${state.roomId}`;
+    $('room-link').value = roomUrl(state.roomId);
     $('owner-note').hidden = !state.isOwner;
     $('guest-note').hidden = state.isOwner;
     $('close-room').hidden = !state.isOwner;
@@ -512,19 +578,19 @@
       }
     });
 
-    try {
-      const res = await fetch('/api/config');
-      const config = await res.json();
-      if (Array.isArray(config.iceServers)) state.iceServers = config.iceServers;
-    } catch { /* keep the default STUN server */ }
+    const { kind, iceServers } = await backend();
+    state.kind = kind;
+    if (Array.isArray(iceServers)) state.iceServers = iceServers;
     connect();
   }
 
   // ------------------------------------------------------------ boot
 
   apply(document);
-  const match = location.pathname.match(/^\/s\/([A-Za-z0-9]{1,40})\/?$/);
-  if (match) initRoom(match[1]);
+  const roomParam = new URLSearchParams(location.search).get('s');
+  const legacy = location.pathname.match(/\/s\/([A-Za-z0-9]{1,40})\/?$/);
+  const roomId = roomParam || (legacy && legacy[1]);
+  if (roomId && /^[A-Za-z0-9]{1,40}$/.test(roomId)) initRoom(roomId);
   else initHome();
 
   // Exposed for automated tests only.

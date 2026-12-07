@@ -17,12 +17,20 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
-      - name: Server tests
+      - name: Lint PHP
+        run: php -l php/api.php && php -l php/config.example.php
+      - name: Server tests (Node and PHP)
         run: npm test
       - name: Install Chromium
         run: npx playwright install --with-deps chromium
       - name: End-to-end transfer between two browsers
         run: npm run test:e2e
+      - name: Build the PHP package
+        run: scripts/build-php.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Ghostfile-php
+          path: dist/Ghostfile-php.zip
 
   docker:
     runs-on: ubuntu-latest
@@ -45,6 +53,8 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v4
+      - name: Build the PHP package
+        run: scripts/build-php.sh
       - name: Publish the version once
         env:
           GH_TOKEN: ${{ github.token }}
@@ -60,4 +70,4 @@ jobs:
             on && /^## \[/ { exit }
             on { print }
           ' CHANGELOG.md > notes.md
-          gh release create "$TAG" --title "Ghostfile $VERSION" --notes-file notes.md --target "$GITHUB_SHA"
+          gh release create "$TAG" --title "Ghostfile $VERSION" --notes-file notes.md --target "$GITHUB_SHA" dist/Ghostfile-php.zip

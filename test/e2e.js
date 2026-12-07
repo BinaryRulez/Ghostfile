@@ -18,6 +18,88 @@ const BACKEND = process.argv[2] === 'php' ? 'php' : 'node';
 
 const SIZE = 6 * 1024 * 1024 + 123; // not a multiple of the chunk size
 
+// Dominant frequency of some samples, by counting zero crossings.
+const FREQUENCY_JS = `(samples, rate) => {
+  let crossings = 0;
+  for (let i = 1; i < samples.length; i++) if ((samples[i - 1] < 0) !== (samples[i] < 0)) crossings++;
+  return crossings / 2 / (samples.length / rate);
+}`;
+
+// MKV with two audio tracks (440 Hz "VO", 880 Hz "VFF" by default) and two subtitle tracks.
+function makeMultiTrackMkv(dir, audioCodecs) {
+  const fr = path.join(dir, 'fr.srt');
+  const en = path.join(dir, 'en.srt');
+  fs.writeFileSync(fr, '1\n00:00:01,000 --> 00:00:04,000\nBonjour <i>tout</i> le monde\n\n2\n00:00:06,000 --> 00:00:09,000\nDeuxième ligne\n');
+  fs.writeFileSync(en, '1\n00:00:01,000 --> 00:00:04,000\nHello everyone\n');
+  const out = path.join(dir, `tracks-${audioCodecs.join('-')}.mkv`);
+  execFileSync('ffmpeg', ['-loglevel', 'error', '-y',
+    '-f', 'lavfi', '-i', 'testsrc=size=320x240:rate=25',
+    '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000',
+    '-f', 'lavfi', '-i', 'sine=frequency=880:sample_rate=48000',
+    '-i', fr, '-i', en, '-t', '12',
+    '-map', '0:v', '-map', '1:a', '-map', '2:a', '-map', '3', '-map', '4',
+    '-c:v', 'libvpx', '-b:v', '400k',
+    '-c:a:0', audioCodecs[0], '-c:a:1', audioCodecs[1], '-ac:a:1', '6',
+    '-c:s:0', 'srt', '-c:s:1', 'ass',
+    '-metadata:s:a:0', 'language=eng', '-metadata:s:a:0', 'title=VO',
+    '-metadata:s:a:1', 'language=fre', '-metadata:s:a:1', 'title=VFF',
+    '-metadata:s:s:0', 'language=fre', '-metadata:s:s:1', 'language=eng',
+    '-disposition:a:0', '0', '-disposition:a:1', 'default', out]);
+  return out;
+}
+
+// Plays an MKV for `page`, checks the audio track choice (by tone) and the subtitles.
+async function checkTracks(page, label, expectDecoder) {
+  await page.click(`button[data-watch][data-name="${path.basename(label)}"]`);
+  await page.waitForSelector('#player-tracks:not([hidden])', { timeout: 30000 });
+  const options = await page.$$eval('#audio-track option', (o) => o.map((x) => x.textContent));
+  assert.equal(options.length, 2, 'two audio tracks');
+  assert.match(options[1], /VFF/);
+  const toneOf = async () => {
+    await page.waitForFunction(() => {
+      const a = window.__ghostfile.state.player.media.audio;
+      return a.lastSamples && a.segments.length && a.playing;
+    }, null, { timeout: 30000 });
+    return page.evaluate(`(${FREQUENCY_JS})(window.__ghostfile.state.player.media.audio.lastSamples, window.__ghostfile.state.player.media.audio.lastRate)`);
+  };
+  let tone = await toneOf();
+  assert.ok(Math.abs(tone - 880) < 20, `default track is VFF (880 Hz), got ${tone}`);
+  // Stays in step with the picture: no resynchronisation during 3 s of playback.
+  const before = await page.evaluate(() => window.__ghostfile.state.player.media.audio.resyncs || 0);
+  await page.waitForTimeout(3000);
+  const after = await page.evaluate(() => ({
+    resyncs: window.__ghostfile.state.player.media.audio.resyncs || 0,
+    playing: window.__ghostfile.state.player.media.audio.playing,
+    paused: document.getElementById('player-video').paused,
+  }));
+  assert.ok(after.resyncs - before <= 1, `audio drifted: ${JSON.stringify(after)}`);
+  assert.ok(after.playing || after.paused, 'audio is playing');
+  const kind = await page.evaluate(() => window.__ghostfile.state.player.media.audio.decoder.kind);
+  if (expectDecoder) assert.equal(kind, expectDecoder);
+  await page.selectOption('#audio-track', { label: options[0] });
+  await page.waitForFunction(() => window.__ghostfile.state.player.media.audio.track.number === 2);
+  tone = await toneOf();
+  assert.ok(Math.abs(tone - 440) < 20, `switched to VO (440 Hz), got ${tone}`);
+
+  // French subtitles, at 2 s.
+  const subOptions = await page.$$eval('#subtitle-track option', (o) => o.map((x) => x.textContent));
+  assert.equal(subOptions.length, 3, 'off + two subtitle tracks');
+  await page.selectOption('#subtitle-track', { index: 1 });
+  await page.evaluate(() => { document.getElementById('player-video').currentTime = 2; });
+  await page.waitForFunction(() => {
+    const v = document.getElementById('player-video');
+    return [...v.textTracks].some((tt) => tt.mode === 'showing' && tt.activeCues && [...tt.activeCues].some((c) => /Bonjour/.test(c.text)));
+  }, null, { timeout: 20000 });
+  // English (ASS) subtitles.
+  await page.selectOption('#subtitle-track', { index: 2 });
+  await page.waitForFunction(() => {
+    const v = document.getElementById('player-video');
+    return [...v.textTracks].some((tt) => tt.mode === 'showing' && tt.cues && [...tt.cues].some((c) => c.text === 'Hello everyone'));
+  }, null, { timeout: 20000 });
+  console.log(`ok - ${path.basename(label)}: audio track choice (${kind}) and subtitles`);
+  await page.click('#player-close');
+}
+
 function sha256(buffer) {
   return crypto.createHash('sha256').update(buffer).digest('hex');
 }
@@ -173,6 +255,17 @@ async function main() {
     assert.equal(await noSw.evaluate(() => window.__ghostfile.state.player.receiver.constructor.name), 'Receiver');
     console.log('ok - video fallback without service worker');
     await noSw.close();
+
+    // MKV with several audio tracks and subtitles, streamed from the owner.
+    const mkvs = [makeMultiTrackMkv(tmp, ['libopus', 'libopus'])];
+    const hasDecoder = fs.existsSync(path.join(__dirname, '..', 'public', 'vendor', 'ghost-audio.wasm'));
+    if (hasDecoder) mkvs.push(makeMultiTrackMkv(tmp, ['ac3', 'eac3']));
+    else console.log('skip - AC-3 / E-AC-3 (decoder not built)');
+    for (const mkv of mkvs) {
+      await owner.setInputFiles('#file-input', mkv);
+      await guest.waitForSelector(`button[data-watch][data-name="${path.basename(mkv)}"]`);
+      await checkTracks(guest, mkv, mkv.includes('ac3') ? 'wasm' : null);
+    }
 
     // Owner leaves: the file disappears for the guests.
     await owner.close({ runBeforeUnload: true });

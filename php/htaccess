@@ -1,6 +1,7 @@
 # Ghostfile (PHP version)
 Options -Indexes
 DirectoryIndex index.html
+AddType application/wasm .wasm
 
 <IfModule mod_headers.c>
     Header always set X-Content-Type-Options "nosniff"

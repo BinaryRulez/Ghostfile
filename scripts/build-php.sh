@@ -9,7 +9,9 @@ rm -rf dist
 mkdir -p "$OUT/data"
 
 cp public/index.html public/style.css public/favicon.svg \
-   public/i18n.js public/transfer.js public/app.js public/poll-worker.js public/sw.js "$OUT/"
+   public/i18n.js public/transfer.js public/app.js public/poll-worker.js public/sw.js \
+   public/mkv.js public/media.js public/audio-worker.js "$OUT/"
+if [ -d public/vendor ]; then cp -r public/vendor "$OUT/vendor"; fi
 cp php/api.php php/config.example.php "$OUT/"
 cp php/htaccess "$OUT/.htaccess"
 cp php/data/htaccess "$OUT/data/.htaccess"

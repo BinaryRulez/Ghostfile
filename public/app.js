@@ -363,10 +363,65 @@
     }).catch(() => false);
   }
 
+  // A fresh <video> for each file: text tracks and audio routing belong to one element.
+  function freshVideo() {
+    const old = $('player-video');
+    const video = document.createElement('video');
+    video.id = 'player-video';
+    video.controls = true;
+    video.playsInline = true;
+    old.replaceWith(video);
+    return video;
+  }
+
+  function fillTrackMenus(player) {
+    const c = player.media;
+    const box = $('player-tracks');
+    if (!c) { box.hidden = true; return; }
+    const audio = $('audio-track');
+    const subs = $('subtitle-track');
+    audio.replaceChildren(...c.audioTracks.map((tr) => el('option', { value: tr.number, text: window.GhostMedia.audioLabel(tr) })));
+    audio.value = c.audioTrack ? String(c.audioTrack.number) : '';
+    audio.disabled = !c.audio || c.audioTracks.length < 2;
+    audio.parentElement.hidden = !c.audioTracks.length;
+    subs.replaceChildren(
+      el('option', { value: '', text: t('subtitles_off') }),
+      ...c.subtitleTracks.map((tr) => el('option', {
+        value: tr.number,
+        text: window.GhostMedia.subtitleLabel(tr),
+        disabled: !window.GhostMedia.isTextSubtitle(tr.codecId),
+      })),
+    );
+    subs.value = c.subtitleTrack ? String(c.subtitleTrack.number) : '';
+    subs.parentElement.hidden = !c.subtitleTracks.length;
+    audio.onchange = () => c.setAudio(Number(audio.value));
+    subs.onchange = () => c.setSubtitle(subs.value ? Number(subs.value) : null);
+    box.hidden = false;
+  }
+
+  // Audio track choice, AC-3/DTS decoding and subtitles for MKV files.
+  async function attachMedia(player, video, source) {
+    if (!window.GhostMKV.isMatroskaName(player.file.name, player.file.mime)) return;
+    player.tracksLoading = true;
+    scheduleRender();
+    try {
+      const controller = await window.GhostMedia.attach(video, source, () => scheduleRender());
+      if (state.player !== player) { if (controller) controller.destroy(); return; }
+      player.media = controller;
+    } catch (err) {
+      console.warn('Ghostfile: cannot read the tracks', err);
+    }
+    player.tracksLoading = false;
+    fillTrackMenus(player);
+    scheduleRender();
+  }
+
   function closePlayer() {
     const p = state.player;
     if (!p) return;
     state.player = null;
+    if (p.media) p.media.destroy();
+    $('player-tracks').hidden = true;
     const video = $('player-video');
     video.pause();
     video.removeAttribute('src');
@@ -381,12 +436,16 @@
 
   async function watch(file) {
     closePlayer();
-    const player = { file, receiver: null, blobUrl: null, error: null };
+    // Start audio now, inside the click: browsers refuse it later.
+    if (window.GhostMKV.isMatroskaName(file.name, file.mime)) {
+      try { window.GhostMedia.audioContext(); } catch { /* no Web Audio */ }
+    }
+    const player = { file, receiver: null, blobUrl: null, error: null, media: null };
     state.player = player;
     $('player').hidden = false;
     $('player-title').textContent = file.name;
     $('player').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-    const video = $('player-video');
+    const video = freshVideo();
     video.onerror = () => {
       if (state.player !== player || !video.getAttribute('src')) return;
       player.error = t('video_unsupported');
@@ -399,6 +458,7 @@
       video.src = player.blobUrl;
       video.play().catch(() => {});
       scheduleRender();
+      attachMedia(player, video, new window.GhostMedia.LocalMedia(local));
       return;
     }
 
@@ -427,6 +487,7 @@
           player.blobUrl = URL.createObjectURL(blob);
           video.src = player.blobUrl;
           video.play().catch(() => {});
+          attachMedia(player, video, new window.GhostMedia.LocalMedia(blob));
         },
       });
       if (file.size > LARGE_BLOB_LIMIT) player.error = t('big_file_warning');
@@ -434,7 +495,10 @@
     scheduleRender();
     try {
       await player.receiver.start();
-      if (streaming) video.play().catch(() => {});
+      if (streaming) {
+        video.play().catch(() => {});
+        attachMedia(player, video, new window.GhostMedia.RemoteMedia(player.receiver));
+      }
     } catch {
       player.receiver.fail('direct');
     }
@@ -446,15 +510,18 @@
     const r = p.receiver;
     const nick = peerNick(p.file.ownerPeerId);
     let text = '';
+    const mediaStatus = p.media && p.media.status();
     if (p.error) text = p.error;
+    else if (mediaStatus) text = mediaStatus;
     else if (!r) text = state.myFiles.has(p.file.fileId) ? t('player_local') : t('player_connecting', { nick });
     else if (r.state === 'failed') text = t(`failed_${r.reason}`);
     else if (r.state === 'queued') text = t('player_queued', { nick });
     else if (r.state === 'connecting') text = t('player_connecting', { nick });
     else if (r.state === 'streaming') text = t('player_streaming', { nick, speed: formatSpeed(r.bytesPerSecond) });
     else if (r.state === 'receiving') text = t('player_loading', { pct: pct(r.received, p.file.size) });
+    if (!text && p.tracksLoading) text = t('tracks_loading');
     $('player-status').textContent = text;
-    $('player-status').className = r && r.state === 'failed' || p.error ? 'error small' : 'muted small';
+    $('player-status').className = (r && r.state === 'failed') || p.error || mediaStatus ? 'error small' : 'muted small';
   }
 
   function removeFile(file) {
@@ -568,7 +635,7 @@
       const busy = d && !d.isFinished();
       const actions = el('div', { class: 'actions' });
       if (isVideo(file)) {
-        actions.append(el('button', { type: 'button', text: t('watch'), 'data-watch': file.fileId, onclick: () => watch(file) }));
+        actions.append(el('button', { type: 'button', text: t('watch'), 'data-watch': file.fileId, 'data-name': file.name, onclick: () => watch(file) }));
       }
       if (!mine) {
         if (busy) actions.append(el('button', { type: 'button', text: t('cancel'), onclick: () => d.cancel() }));

@@ -9,6 +9,8 @@
   <link rel="stylesheet" href="style.css">
   <script src="i18n.js" defer></script>
   <script src="transfer.js" defer></script>
+  <script src="mkv.js" defer></script>
+  <script src="media.js" defer></script>
   <script src="app.js" defer></script>
 </head>
 <body>
@@ -54,6 +56,10 @@
           <button type="button" class="ghost" id="player-close" data-i18n="close_player"></button>
         </div>
         <video id="player-video" controls playsinline></video>
+        <div class="player-tracks" id="player-tracks" hidden>
+          <label><span data-i18n="audio_track"></span> <select id="audio-track"></select></label>
+          <label><span data-i18n="subtitle_track"></span> <select id="subtitle-track"></select></label>
+        </div>
         <p class="muted small" id="player-status" role="status"></p>
       </div>
 

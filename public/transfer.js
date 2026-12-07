@@ -20,6 +20,68 @@
   const CONNECT_TIMEOUT_MS = 25 * 1000;
   const MAX_ACTIVE_SENDS = 3;
 
+  // Media packets travel as one binary blob: per packet a 22-byte header
+  // (track u16, time f64, duration f64 or NaN, length u32) then the data.
+  function packPackets(packets) {
+    let total = 0;
+    for (const p of packets) total += 22 + p.data.length;
+    const out = new Uint8Array(total);
+    const view = new DataView(out.buffer);
+    let o = 0;
+    for (const p of packets) {
+      view.setUint16(o, p.track);
+      view.setFloat64(o + 2, p.time);
+      view.setFloat64(o + 10, p.duration == null ? NaN : p.duration);
+      view.setUint32(o + 18, p.data.length);
+      out.set(p.data, o + 22);
+      o += 22 + p.data.length;
+    }
+    return out;
+  }
+
+  function unpackPackets(bytes) {
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const packets = [];
+    let o = 0;
+    while (o + 22 <= bytes.length) {
+      const length = view.getUint32(o + 18);
+      const duration = view.getFloat64(o + 10);
+      packets.push({
+        track: view.getUint16(o),
+        time: view.getFloat64(o + 2),
+        duration: Number.isNaN(duration) ? null : duration,
+        data: bytes.subarray(o + 22, o + 22 + length),
+      });
+      o += 22 + length;
+    }
+    return packets;
+  }
+
+  function toBase64(bytes) {
+    let s = '';
+    for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+    return btoa(s);
+  }
+
+  function fromBase64(text) {
+    const s = atob(text);
+    const out = new Uint8Array(s.length);
+    for (let i = 0; i < s.length; i++) out[i] = s.charCodeAt(i);
+    return out;
+  }
+
+  /** Track list in a form that fits in JSON. */
+  function serializeInfo(info) {
+    return {
+      duration: info.duration,
+      tracks: info.tracks.map((t) => ({ ...t, codecPrivate: t.codecPrivate ? toBase64(t.codecPrivate) : null, compression: null })),
+    };
+  }
+
+  function deserializeInfo(info) {
+    return { ...info, tracks: info.tracks.map((t) => ({ ...t, codecPrivate: t.codecPrivate ? fromBase64(t.codecPrivate) : null })) };
+  }
+
   function speedTracker() {
     const samples = [];
     return (bytes) => {
@@ -223,9 +285,21 @@
     constructor(opts) {
       super({ ...opts, label: 'stream', writable: null });
       this.requests = new Map(); // id -> { port }
+      this.mediaRequests = new Map(); // id -> { resolve, reject, chunks }
       this.pending = [];
       this.current = null;
+      this.currentMedia = null;
       this.nextId = 1;
+    }
+
+    /** Asks the sender for the track list ({ op: 'info' }) or packets ({ op: 'window', from, to, tracks }). */
+    media(params) {
+      if (this.isFinished()) return Promise.reject(new Error(this.reason || 'closed'));
+      const id = this.nextId++;
+      return new Promise((resolve, reject) => {
+        this.mediaRequests.set(id, { resolve, reject, chunks: [], params });
+        this.send({ media: id, ...params });
+      });
     }
 
     onOpen() {
@@ -259,6 +333,27 @@
       if (typeof data === 'string') {
         let msg;
         try { msg = JSON.parse(data); } catch { return; }
+        if (msg.mres !== undefined) {
+          const m = this.mediaRequests.get(msg.mres);
+          if (!m) return;
+          if (msg.error) { this.mediaRequests.delete(msg.mres); m.reject(new Error(msg.error)); }
+          else if (msg.info) { this.mediaRequests.delete(msg.mres); m.resolve(deserializeInfo(msg.info)); }
+          else this.currentMedia = msg.mres;
+          return;
+        }
+        if (msg.mdone !== undefined) {
+          const m = this.mediaRequests.get(msg.mdone);
+          this.mediaRequests.delete(msg.mdone);
+          this.currentMedia = null;
+          if (m) {
+            const total = m.chunks.reduce((n, c) => n + c.byteLength, 0);
+            const bytes = new Uint8Array(total);
+            let o = 0;
+            for (const c of m.chunks) { bytes.set(new Uint8Array(c), o); o += c.byteLength; }
+            m.resolve(unpackPackets(bytes));
+          }
+          return;
+        }
         if (msg.res !== undefined) this.current = msg.res;
         else if (msg.done !== undefined) {
           const r = this.requests.get(msg.done);
@@ -270,6 +365,11 @@
         }
         return;
       }
+      if (this.currentMedia !== null) {
+        const m = this.mediaRequests.get(this.currentMedia);
+        if (m) m.chunks.push(data);
+        return;
+      }
       this.received += data.byteLength;
       const r = this.requests.get(this.current);
       if (r) r.port.postMessage(data, [data]);
@@ -277,11 +377,17 @@
       this.emitThrottled();
     }
 
+    rejectMedia(reason) {
+      for (const m of this.mediaRequests.values()) m.reject(new Error(reason));
+      this.mediaRequests.clear();
+    }
+
     stop() {
       if (this.isFinished()) return;
       this.state = 'done';
       for (const r of this.requests.values()) r.port.postMessage({ error: 'closed' });
       this.requests.clear();
+      this.rejectMedia('closed');
       try { this.pc.close(); } catch { /* ignore */ }
       this.emit();
     }
@@ -289,6 +395,7 @@
     fail(reason) {
       for (const r of this.requests.values()) r.port.postMessage({ error: reason });
       this.requests.clear();
+      this.rejectMedia(reason);
       super.fail(reason);
     }
   }
@@ -487,7 +594,7 @@
         if (typeof m.data !== 'string') return;
         let msg;
         try { msg = JSON.parse(m.data); } catch { return; }
-        if (msg.req !== undefined) {
+        if (msg.req !== undefined || msg.media !== undefined) {
           this.queue.push(msg);
           this.serveLoop();
         } else if (msg.cancel !== undefined) {
@@ -508,6 +615,10 @@
       try {
         while (this.queue.length && dc.readyState === 'open') {
           const r = this.queue.shift();
+          if (r.media !== undefined) {
+            await this.serveMedia(r);
+            continue;
+          }
           this.currentReq = r.req;
           this.cancelCurrent = false;
           const start = Math.max(0, Math.min(Number(r.start) || 0, size));
@@ -535,6 +646,36 @@
         this.fail('read');
       } finally {
         this.looping = false;
+      }
+    }
+
+    async serveMedia(r) {
+      const dc = this.dc;
+      const reader = window.GhostMKV && window.GhostMKV.readerFor(this.file);
+      try {
+        if (!reader) throw new Error('unsupported');
+        if (r.op === 'info') {
+          dc.send(JSON.stringify({ mres: r.media, info: serializeInfo(await reader.info()) }));
+          return;
+        }
+        if (r.op !== 'window') throw new Error('bad_request');
+        const tracks = Array.isArray(r.tracks) ? r.tracks.map(Number).slice(0, 8) : [];
+        const from = Math.max(0, Number(r.from) || 0);
+        const to = Math.min(from + 120, Number(r.to) || 0);
+        const bytes = packPackets(await reader.window(from, to, tracks));
+        dc.send(JSON.stringify({ mres: r.media, bytes: bytes.length }));
+        for (let o = 0; o < bytes.length; o += CHUNK_SIZE) {
+          if (dc.readyState !== 'open') return;
+          if (dc.bufferedAmount > HIGH_WATER) {
+            await this.waitForLowBuffer();
+            o -= CHUNK_SIZE;
+            continue;
+          }
+          dc.send(bytes.slice(o, o + CHUNK_SIZE));
+        }
+        dc.send(JSON.stringify({ mdone: r.media }));
+      } catch (err) {
+        if (dc.readyState === 'open') dc.send(JSON.stringify({ mres: r.media, error: (err && err.message) || 'error' }));
       }
     }
 
@@ -581,5 +722,5 @@
     }
   }
 
-  window.GhostTransfer = { Receiver, StreamReceiver, SenderPool, CHUNK_SIZE, MAX_ACTIVE_SENDS };
+  window.GhostTransfer = { Receiver, StreamReceiver, SenderPool, CHUNK_SIZE, MAX_ACTIVE_SENDS, packPackets, unpackPackets };
 })();

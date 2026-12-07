@@ -56,7 +56,8 @@ test('decodes AC-3, E-AC-3 and DTS from Matroska', { skip }, async () => {
     const rate = M._dec_rate(dec);
     const out = new Float32Array(M.HEAPF32.buffer, M._dec_output(dec), samples * channels);
     const first = new Float32Array(samples);
-    for (let i = 0; i < samples; i++) first[i] = out[i * channels];
+    // Mix all channels: a mono tone upmixed to 5.1 sits in the centre channel.
+    for (let i = 0; i < samples; i++) for (let ch = 0; ch < channels; ch++) first[i] += out[i * channels + ch];
     const f = frequency(first.subarray(rate, 3 * rate), rate);
     console.log(codec, { channels, rate, seconds: samples / rate, frequency: Math.round(f) });
     assert.equal(rate, 48000);

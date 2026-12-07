@@ -57,7 +57,7 @@
 
     async start() {
       const pc = (this.pc = new RTCPeerConnection({ iceServers: this.iceServers }));
-      const dc = (this.dc = pc.createDataChannel('file', { ordered: true }));
+      const dc = (this.dc = pc.createDataChannel(this.label || 'file', { ordered: true }));
       dc.binaryType = 'arraybuffer';
       pc.onicecandidate = (e) => {
         if (e.candidate) this.signal({ candidate: e.candidate.toJSON() });
@@ -67,17 +67,22 @@
       };
       dc.onmessage = (e) => this.onMessage(e.data);
       dc.onclose = () => {
-        if (this.state === 'connecting' || this.state === 'receiving' || this.state === 'queued') {
+        if (['connecting', 'receiving', 'queued', 'streaming'].includes(this.state)) {
           this.fail(this.header ? 'interrupted' : 'direct');
         }
       };
-      dc.onopen = () => clearTimeout(this.timer);
+      dc.onopen = () => {
+        clearTimeout(this.timer);
+        this.onOpen();
+      };
       const offer = await pc.createOffer();
       await pc.setLocalDescription(offer);
       this.signal({ sdp: pc.localDescription.toJSON() });
       this.armTimeout();
       this.emit();
     }
+
+    onOpen() {}
 
     armTimeout() {
       clearTimeout(this.timer);
@@ -150,6 +155,11 @@
         if (this.writable) {
           await this.writeChain;
           await this.writable.close();
+        } else if (this.onBlob) {
+          // Kept in memory for the video player instead of saved.
+          const blob = new Blob(this.chunks, { type: this.file.mime || 'application/octet-stream' });
+          this.chunks = [];
+          this.onBlob(blob);
         } else {
           const blob = new Blob(this.chunks, { type: this.file.mime || 'application/octet-stream' });
           this.chunks = [];
@@ -200,6 +210,86 @@
     emit() {
       this.lastEmit = performance.now();
       this.onUpdate(this);
+    }
+  }
+
+  // ---------------------------------------------------------- StreamReceiver
+
+  // Plays a video while it is still on the sender's computer. Same connection
+  // setup as Receiver, but on a "stream" channel: the receiver asks for byte
+  // ranges ({ req, start, end }) and the sender answers each one in order with
+  // { res } + binary chunks + { done }. { cancel } drops a range.
+  class StreamReceiver extends Receiver {
+    constructor(opts) {
+      super({ ...opts, label: 'stream', writable: null });
+      this.requests = new Map(); // id -> { port }
+      this.pending = [];
+      this.current = null;
+      this.nextId = 1;
+    }
+
+    onOpen() {
+      this.state = 'streaming';
+      for (const m of this.pending) this.dc.send(JSON.stringify(m));
+      this.pending = [];
+      this.emit();
+    }
+
+    send(message) {
+      if (this.dc && this.dc.readyState === 'open') this.dc.send(JSON.stringify(message));
+      else this.pending.push(message);
+    }
+
+    /** Serves bytes start..end (inclusive) into a MessagePort from the service worker. */
+    request(start, end, port) {
+      if (this.isFinished()) {
+        port.postMessage({ error: this.reason || 'closed' });
+        return;
+      }
+      const id = this.nextId++;
+      this.requests.set(id, { port });
+      port.onmessage = (e) => {
+        if (e.data && e.data.cancel && this.requests.delete(id)) this.send({ cancel: id });
+      };
+      this.send({ req: id, start, end });
+    }
+
+    onMessage(data) {
+      if (this.isFinished()) return;
+      if (typeof data === 'string') {
+        let msg;
+        try { msg = JSON.parse(data); } catch { return; }
+        if (msg.res !== undefined) this.current = msg.res;
+        else if (msg.done !== undefined) {
+          const r = this.requests.get(msg.done);
+          if (r) r.port.postMessage({ done: true });
+          this.requests.delete(msg.done);
+          this.current = null;
+        } else if (msg.error) {
+          this.fail(msg.error === 'read' ? 'read' : 'interrupted');
+        }
+        return;
+      }
+      this.received += data.byteLength;
+      const r = this.requests.get(this.current);
+      if (r) r.port.postMessage(data, [data]);
+      this.bytesPerSecond = this.speed(this.received);
+      this.emitThrottled();
+    }
+
+    stop() {
+      if (this.isFinished()) return;
+      this.state = 'done';
+      for (const r of this.requests.values()) r.port.postMessage({ error: 'closed' });
+      this.requests.clear();
+      try { this.pc.close(); } catch { /* ignore */ }
+      this.emit();
+    }
+
+    fail(reason) {
+      for (const r of this.requests.values()) r.port.postMessage({ error: reason });
+      this.requests.clear();
+      super.fail(reason);
     }
   }
 
@@ -300,10 +390,16 @@
         if (pc.connectionState === 'failed') this.fail('interrupted');
       };
       pc.ondatachannel = (e) => {
-        if (e.channel.label !== 'file' || this.dc) return;
+        if ((e.channel.label !== 'file' && e.channel.label !== 'stream') || this.dc) return;
         this.dc = e.channel;
         this.dc.binaryType = 'arraybuffer';
         this.dc.bufferedAmountLowThreshold = LOW_WATER;
+        if (e.channel.label === 'stream') {
+          this.streaming = true;
+          if (this.dc.readyState === 'open') this.serveStream();
+          else this.dc.onopen = () => this.serveStream();
+          return;
+        }
         this.dc.onmessage = (m) => {
           if (m.data === 'done') this.complete();
         };
@@ -381,6 +477,67 @@
       this.updateProgress();
     }
 
+    serveStream() {
+      clearTimeout(this.timer);
+      this.state = 'sending';
+      this.queue = [];
+      this.served = 0;
+      const dc = this.dc;
+      dc.onmessage = (m) => {
+        if (typeof m.data !== 'string') return;
+        let msg;
+        try { msg = JSON.parse(m.data); } catch { return; }
+        if (msg.req !== undefined) {
+          this.queue.push(msg);
+          this.serveLoop();
+        } else if (msg.cancel !== undefined) {
+          if (this.currentReq === msg.cancel) this.cancelCurrent = true;
+          else this.queue = this.queue.filter((q) => q.req !== msg.cancel);
+        }
+      };
+      // The viewer closing the player ends the stream normally.
+      dc.onclose = () => this.complete();
+      this.emit();
+    }
+
+    async serveLoop() {
+      if (this.looping) return;
+      this.looping = true;
+      const dc = this.dc;
+      const size = this.file.size;
+      try {
+        while (this.queue.length && dc.readyState === 'open') {
+          const r = this.queue.shift();
+          this.currentReq = r.req;
+          this.cancelCurrent = false;
+          const start = Math.max(0, Math.min(Number(r.start) || 0, size));
+          const end = Math.min(size - 1, Number(r.end));
+          dc.send(JSON.stringify({ res: r.req }));
+          let offset = start;
+          while (offset <= end && !this.cancelCurrent) {
+            if (dc.readyState !== 'open') return;
+            if (dc.bufferedAmount > HIGH_WATER) {
+              await this.waitForLowBuffer();
+              continue;
+            }
+            const buffer = await this.file.slice(offset, Math.min(offset + CHUNK_SIZE, end + 1)).arrayBuffer();
+            if (dc.readyState !== 'open') return;
+            dc.send(buffer);
+            offset += buffer.byteLength;
+            this.served += buffer.byteLength;
+          }
+          dc.send(JSON.stringify({ done: r.req }));
+          this.currentReq = null;
+          this.emit();
+        }
+      } catch {
+        try { dc.send(JSON.stringify({ error: 'read' })); } catch { /* ignore */ }
+        this.fail('read');
+      } finally {
+        this.looping = false;
+      }
+    }
+
     updateProgress() {
       if (!this.dc || this.isFinished()) return;
       // Bytes handed to the channel minus what is still buffered locally.
@@ -424,5 +581,5 @@
     }
   }
 
-  window.GhostTransfer = { Receiver, SenderPool, CHUNK_SIZE, MAX_ACTIVE_SENDS };
+  window.GhostTransfer = { Receiver, StreamReceiver, SenderPool, CHUNK_SIZE, MAX_ACTIVE_SENDS };
 })();

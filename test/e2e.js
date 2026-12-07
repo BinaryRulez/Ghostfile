@@ -62,12 +62,19 @@ async function main() {
   fs.writeFileSync(filePath, payload);
   const expected = sha256(payload);
 
+  // A real, seekable WebM video (VP8), big enough to need several range requests.
+  const videoPath = path.join(tmp, 'clip.webm');
+  execFileSync('ffmpeg', ['-loglevel', 'error', '-f', 'lavfi', '-i', 'testsrc=size=640x360:rate=25', '-t', '10',
+    '-vf', 'noise=alls=30:allf=t',
+    '-c:v', 'libvpx', '-b:v', '3M', '-y', videoPath]);
+  const videoSize = fs.statSync(videoPath).size;
+
   const browser = await chromium.launch({
     executablePath: process.env.CHROMIUM_PATH || undefined,
-    args: ['--disable-features=WebRtcHideLocalIpsWithMdns'],
+    args: ['--disable-features=WebRtcHideLocalIpsWithMdns', '--autoplay-policy=no-user-gesture-required'],
   });
-  const newPage = async (setup) => {
-    const context = await browser.newContext({ acceptDownloads: true, locale: 'en-US' });
+  const newPage = async (setup, contextOptions = {}) => {
+    const context = await browser.newContext({ acceptDownloads: true, locale: 'en-US', ...contextOptions });
     const page = await context.newPage();
     page.on('pageerror', (err) => console.error('page error:', err));
     if (setup) await page.addInitScript(setup);
@@ -130,6 +137,42 @@ async function main() {
     const written = await guest2.evaluate(() => window.__written.flat());
     assert.equal(sha256(Buffer.from(written)), expected, 'stream download matches');
     console.log('ok - streamed download to disk');
+
+    // Video: guest 1 watches while the file stays on the owner's computer (service worker streaming).
+    await owner.setInputFiles('#file-input', videoPath);
+    await guest.waitForSelector('button[data-watch]');
+    await guest.click('button[data-watch]');
+    await guest.waitForFunction(() => {
+      const v = document.getElementById('player-video');
+      return v.readyState >= 3 && v.currentTime > 0.5;
+    }, null, { timeout: 30000 });
+    assert.equal(await guest.evaluate(() => window.__ghostfile.state.player.receiver.constructor.name), 'StreamReceiver');
+    await owner.waitForSelector('text=is watching');
+    // Jump near the end: the player asks for a new range.
+    await guest.evaluate(() => { document.getElementById('player-video').currentTime = 8; });
+    await guest.waitForFunction(() => {
+      const v = document.getElementById('player-video');
+      return !v.seeking && v.currentTime >= 8 && v.readyState >= 2;
+    }, null, { timeout: 30000 });
+    const streamed = await guest.evaluate(() => window.__ghostfile.state.player.receiver.received);
+    assert.ok(streamed > 0, 'bytes streamed');
+    console.log(`ok - video streamed and seeked (${streamed} of ${videoSize} bytes fetched)`);
+    await guest.click('#player-close');
+    await owner.waitForFunction(() => !document.body.textContent.includes('is watching'));
+    console.log('ok - closing the player ends the stream');
+
+    // Without a service worker, the video is loaded whole, then played.
+    const noSw = await newPage(null, { serviceWorkers: 'block' });
+    await noSw.goto(link);
+    await noSw.waitForSelector('button[data-watch]');
+    await noSw.click('button[data-watch]');
+    await noSw.waitForFunction(() => {
+      const v = document.getElementById('player-video');
+      return v.readyState >= 3 && v.currentTime > 0.5;
+    }, null, { timeout: 40000 });
+    assert.equal(await noSw.evaluate(() => window.__ghostfile.state.player.receiver.constructor.name), 'Receiver');
+    console.log('ok - video fallback without service worker');
+    await noSw.close();
 
     // Owner leaves: the file disappears for the guests.
     await owner.close({ runBeforeUnload: true });

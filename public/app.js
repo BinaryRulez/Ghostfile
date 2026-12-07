@@ -2,7 +2,7 @@
 
 (function () {
   const { t, apply } = window.I18N;
-  const { Receiver, SenderPool } = window.GhostTransfer;
+  const { Receiver, StreamReceiver, SenderPool } = window.GhostTransfer;
   const $ = (id) => document.getElementById(id);
 
   const LARGE_BLOB_LIMIT = 2 * 1024 * 1024 * 1024;
@@ -150,6 +150,8 @@
     kind: 'ws',
     worker: null,
     pollAuth: null,
+    player: null, // { file, receiver, blobUrl }
+    streamingReady: null, // Promise<boolean>: service worker controls the page
   };
 
   const senders = new SenderPool({
@@ -268,7 +270,10 @@
 
   function onSignal(msg) {
     const data = msg.data || {};
-    const download = [...state.downloads.values()].find((d) => d.transferId === msg.transferId);
+    const playing = state.player && state.player.receiver;
+    const download = playing && playing.transferId === msg.transferId
+      ? playing
+      : [...state.downloads.values()].find((d) => d.transferId === msg.transferId);
     if (download) {
       if (download.file.ownerPeerId === msg.from) download.onSignal(data);
       return;
@@ -326,6 +331,130 @@
     } catch {
       receiver.fail('direct');
     }
+  }
+
+  // ------------------------------------------------------------ video player
+
+  const VIDEO_EXTENSIONS = /\.(mp4|m4v|webm|mov|mkv|ogv)$/i;
+  function isVideo(file) {
+    return (file.mime || '').startsWith('video/') || VIDEO_EXTENSIONS.test(file.name || '');
+  }
+
+  // Playing while the file is still on the sender's computer needs the service
+  // worker (HTTPS or localhost). Without it, the video is loaded whole first.
+  function setupStreaming() {
+    if (!('serviceWorker' in navigator) || !window.isSecureContext) return Promise.resolve(false);
+    navigator.serviceWorker.addEventListener('message', (e) => {
+      const m = e.data;
+      if (!m || m.type !== 'ghost-range' || !e.ports[0]) return;
+      const receiver = state.player && state.player.receiver;
+      if (receiver && receiver.streamId === m.streamId) receiver.request(m.start, m.end, e.ports[0]);
+      else e.ports[0].postMessage({ error: 'gone' });
+    });
+    return navigator.serviceWorker.register('sw.js').then(() => {
+      if (navigator.serviceWorker.controller) return true;
+      return new Promise((resolve) => {
+        const timer = setTimeout(() => resolve(false), 4000);
+        navigator.serviceWorker.addEventListener('controllerchange', () => {
+          clearTimeout(timer);
+          resolve(true);
+        });
+      });
+    }).catch(() => false);
+  }
+
+  function closePlayer() {
+    const p = state.player;
+    if (!p) return;
+    state.player = null;
+    const video = $('player-video');
+    video.pause();
+    video.removeAttribute('src');
+    video.load();
+    if (p.receiver) {
+      if (p.receiver.stop) p.receiver.stop();
+      else p.receiver.cancel();
+    }
+    if (p.blobUrl) URL.revokeObjectURL(p.blobUrl);
+    $('player').hidden = true;
+  }
+
+  async function watch(file) {
+    closePlayer();
+    const player = { file, receiver: null, blobUrl: null, error: null };
+    state.player = player;
+    $('player').hidden = false;
+    $('player-title').textContent = file.name;
+    $('player').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    const video = $('player-video');
+    video.onerror = () => {
+      if (state.player !== player || !video.getAttribute('src')) return;
+      player.error = t('video_unsupported');
+      scheduleRender();
+    };
+
+    const local = state.myFiles.get(file.fileId);
+    if (local) {
+      player.blobUrl = URL.createObjectURL(local);
+      video.src = player.blobUrl;
+      video.play().catch(() => {});
+      scheduleRender();
+      return;
+    }
+
+    const streaming = await state.streamingReady;
+    if (state.player !== player) return;
+    const common = {
+      file,
+      transferId: randomId(16),
+      iceServers: state.iceServers,
+      signal: (data) => wsSend({ type: 'signal', to: file.ownerPeerId, transferId: player.receiver.transferId, fileId: file.fileId, data }),
+      onUpdate: () => scheduleRender(),
+    };
+    if (streaming) {
+      player.receiver = new StreamReceiver(common);
+      player.receiver.streamId = randomId(12);
+      video.src = new URL(
+        `ghost-stream/${player.receiver.streamId}/${file.size}/${encodeURIComponent(file.mime || 'video/mp4')}`,
+        location.href,
+      ).href;
+    } else {
+      player.receiver = new Receiver({
+        ...common,
+        writable: null,
+        onBlob: (blob) => {
+          if (state.player !== player) return;
+          player.blobUrl = URL.createObjectURL(blob);
+          video.src = player.blobUrl;
+          video.play().catch(() => {});
+        },
+      });
+      if (file.size > LARGE_BLOB_LIMIT) player.error = t('big_file_warning');
+    }
+    scheduleRender();
+    try {
+      await player.receiver.start();
+      if (streaming) video.play().catch(() => {});
+    } catch {
+      player.receiver.fail('direct');
+    }
+  }
+
+  function renderPlayer() {
+    const p = state.player;
+    if (!p) return;
+    const r = p.receiver;
+    const nick = peerNick(p.file.ownerPeerId);
+    let text = '';
+    if (p.error) text = p.error;
+    else if (!r) text = state.myFiles.has(p.file.fileId) ? t('player_local') : t('player_connecting', { nick });
+    else if (r.state === 'failed') text = t(`failed_${r.reason}`);
+    else if (r.state === 'queued') text = t('player_queued', { nick });
+    else if (r.state === 'connecting') text = t('player_connecting', { nick });
+    else if (r.state === 'streaming') text = t('player_streaming', { nick, speed: formatSpeed(r.bytesPerSecond) });
+    else if (r.state === 'receiving') text = t('player_loading', { pct: pct(r.received, p.file.size) });
+    $('player-status').textContent = text;
+    $('player-status').className = r && r.state === 'failed' || p.error ? 'error small' : 'muted small';
   }
 
   function removeFile(file) {
@@ -407,6 +536,11 @@
     for (const s of senders.transfers.values()) {
       if (s.fileId !== fileId) continue;
       const nick = peerNick(s.peerId);
+      if (s.streaming && !s.isFinished()) {
+        items.push(el('div', { class: 'transfer sending' }, el('span', { text: `▶ ${t('watching', { nick })}` })));
+        continue;
+      }
+      if (s.streaming) continue;
       if (s.state === 'queued') items.push(el('div', { class: 'transfer queued' }, el('span', { text: t('sending_queued', { nick }) })));
       else if (s.state === 'connecting' || s.state === 'sending') {
         items.push(el('div', { class: 'transfer sending' }, [
@@ -433,6 +567,9 @@
       const d = state.downloads.get(file.fileId);
       const busy = d && !d.isFinished();
       const actions = el('div', { class: 'actions' });
+      if (isVideo(file)) {
+        actions.append(el('button', { type: 'button', text: t('watch'), 'data-watch': file.fileId, onclick: () => watch(file) }));
+      }
       if (!mine) {
         if (busy) actions.append(el('button', { type: 'button', text: t('cancel'), onclick: () => d.cancel() }));
         else actions.append(el('button', { type: 'button', class: 'primary', text: t('download'), 'data-file': file.fileId, onclick: () => download(file) }));
@@ -478,6 +615,7 @@
     $('nick-button').textContent = state.nick;
     renderFiles();
     renderPeers();
+    renderPlayer();
   }
 
   // ------------------------------------------------------------ room setup
@@ -555,6 +693,8 @@
     render();
     initNickEditor();
     initDragAndDrop();
+    state.streamingReady = setupStreaming();
+    $('player-close').addEventListener('click', closePlayer);
 
     $('copy-link').addEventListener('click', async () => {
       const link = $('room-link').value;

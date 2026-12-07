@@ -9,6 +9,7 @@ Share files browser to browser, in rooms. Nothing is uploaded.
 2. Copy the link and send it to whoever you want. Opening the link puts them in the room, no account needed.
 3. Drag and drop a file onto the page. It shows up in the room's list, **but nothing is sent yet**: the file stays on your computer.
 4. Anyone in the room can click **Download**. The file then travels directly from your browser to theirs over WebRTC, encrypted, without going through the server.
+5. Videos also get a **Watch** button: they play right away, streamed from your browser while you keep the tab open, and you can skip ahead.
 
 The server only knows the rooms, who is in them, and the names and sizes of the files announced. It introduces the browsers to each other and never sees a byte of file content.
 
@@ -19,6 +20,7 @@ It runs on **basic PHP shared hosting** (drop a folder by FTP, no database) or a
 - **Keep your tab open.** A file can only be downloaded while the person who dropped it is still in the room. Closing or reloading the tab removes their files from the list.
 - **No relay.** Ghostfile has no TURN relay, so it uses no bandwidth for files. When both people are behind strict firewalls (some corporate or mobile networks), the direct connection fails and the page says so. Trying from another network, such as a phone hotspot, usually works.
 - **Big files.** Chrome and Edge ask where to save and write straight to disk, with no size limit. Firefox and Safari build the file in memory before saving it, so the page warns above 2 GB.
+- **Videos** stream through a small service worker (`sw.js`), which needs HTTPS (or `localhost`). Without it, the video is loaded whole before playing. Playable formats are the browser's own: MP4 (H.264) and WebM everywhere, MKV and MOV in some browsers.
 - **Speed** depends on the sender's upload bandwidth. A sender serves up to 3 downloads at once; the next ones wait their turn.
 - **Room owner** can remove any file, remove a person (that browser cannot come back for 24 hours) and close the room for everyone. Ownership is a secret token saved in the creator's browser.
 - Only open files from people you trust: Ghostfile does not scan what you receive.
@@ -144,6 +146,7 @@ Code layout:
 - `php/api.php`: the same for PHP hosting, with polling. `scripts/build-php.sh` builds the upload folder and zip in `dist/`.
 - `public/app.js`: the page (home, room, rendering). It asks `api.php` first and falls back to the Node server.
 - `public/poll-worker.js`: polling loop for the PHP backend, in a Web Worker.
+- `public/sw.js`: service worker that streams videos: it turns the player's range requests into requests to the sender.
 - `public/transfer.js`: WebRTC transfer (receiver, sender pool and queue).
 - `public/i18n.js`: English and French text.
 

@@ -2,6 +2,13 @@
 
 All notable changes to Ghostfile are listed here. Versions follow [Semantic Versioning](https://semver.org/).
 
+## [1.2.0] - 2026-12-07
+
+- **Video player.** Videos shared in a room get a **Watch** button. The video plays while it is still on the sender's computer: a service worker turns the player's byte-range requests into WebRTC requests to the sender, so playback starts right away and seeking works.
+- Where streaming is not possible (no service worker, page not on HTTPS), the video is loaded whole, then played.
+- The sender sees who is watching. Your own videos play straight from your disk.
+- Formats are whatever the browser plays (MP4/H.264, WebM; MKV and MOV depending on the browser); otherwise the player says to download the file.
+
 ## [1.1.0] - 2026-12-07
 
 - **Runs on plain PHP shared hosting** (for example OVH, 100 MB plans): `api.php` replaces the Node server, with HTTP polling instead of WebSocket and one locked file per room instead of memory. No database, no Node, no setup.

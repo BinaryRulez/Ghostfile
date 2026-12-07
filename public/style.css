@@ -202,3 +202,9 @@ button.nick {
 }
 
 .fatal { text-align: center; margin-top: 4rem; }
+
+/* Video player */
+.player { margin-top: 1rem; }
+.player-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-right: 1rem; }
+.player video { display: block; width: 100%; max-height: 70vh; background: #000; border-radius: 8px; }
+.player p { margin: 0.5rem 0 0; }

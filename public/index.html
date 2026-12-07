@@ -48,6 +48,15 @@
 
       <div class="status" id="status" role="status" hidden></div>
 
+      <div class="player card" id="player" hidden>
+        <div class="card-head">
+          <h2 class="player-title" id="player-title"></h2>
+          <button type="button" class="ghost" id="player-close" data-i18n="close_player"></button>
+        </div>
+        <video id="player-video" controls playsinline></video>
+        <p class="muted small" id="player-status" role="status"></p>
+      </div>
+
       <div class="layout">
         <div class="files card">
           <div class="card-head">

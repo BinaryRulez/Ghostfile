@@ -23,6 +23,8 @@ jobs:
         run: npm test
       - name: Install Chromium
         run: npx playwright install --with-deps chromium
+      - name: Install ffmpeg (makes the test video)
+        run: sudo apt-get update -q && sudo apt-get install -y -q ffmpeg
       - name: End-to-end transfer between two browsers
         run: npm run test:e2e
       - name: Build the PHP package

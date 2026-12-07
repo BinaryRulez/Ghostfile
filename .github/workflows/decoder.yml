@@ -1,0 +1,50 @@
+name: Audio decoder
+
+# Builds FFmpeg's audio decoders to WebAssembly (public/vendor/ghost-audio.*),
+# checks them on real AC-3 / E-AC-3 / DTS tracks, and commits the result to
+# main so the site works from a plain checkout.
+
+on:
+  push:
+    paths:
+      - 'tools/decoder/**'
+      - '.github/workflows/decoder.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mymindstorm/setup-emsdk@v14
+        with:
+          version: 3.1.74
+      - uses: actions/cache@v4
+        with:
+          path: tools/decoder/.build
+          key: ffmpeg-${{ hashFiles('tools/decoder/build.sh') }}
+      - name: Build
+        run: tools/decoder/build.sh
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install ffmpeg (test files)
+        run: sudo apt-get update -q && sudo apt-get install -y -q ffmpeg
+      - name: Test the decoder
+        run: node --test test/decoder.test.js
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ghost-audio
+          path: public/vendor/
+      - name: Commit the build
+        if: github.ref == 'refs/heads/main'
+        run: |
+          git add public/vendor
+          if git diff --cached --quiet; then echo "No change"; exit 0; fi
+          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+            commit -m "Build the audio decoder (tools/decoder)"
+          git pull --rebase origin main
+          git push origin HEAD:main

@@ -2,6 +2,10 @@
 
 All notable changes to Ghostfile are listed here. Versions follow [Semantic Versioning](https://semver.org/).
 
+## [1.3.2] - 2026-12-07
+
+- On a Mac, "direct connection impossible" now explains the macOS 15+ setting that blocks it: System Settings › Privacy & Security › Local Network must allow the browser.
+
 ## [1.3.1] - 2026-12-07
 
 - **PHP hosting: rooms no longer "disappear".** On shared hosting (OVH…) file locks can be ignored by the network storage, so a request could read a room while another was rewriting it, and the page then said the room did not exist. Rooms are now locked with an atomic folder and saved with write-then-rename, and the page only believes "room not found" if it repeats.

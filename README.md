@@ -18,6 +18,7 @@ It runs on **basic PHP shared hosting** (drop a folder by FTP, no database) or a
 ## What to know
 
 - **Keep your tab open.** A file can only be downloaded while the person who dropped it is still in the room. Closing or reloading the tab removes their files from the list.
+- **Mac users**: macOS 15 and later asks each browser for *Local Network* access. Without it, direct connections fail, even on the same network. Turn it on in System Settings › Privacy & Security › Local Network, then restart the browser.
 - **No relay.** Ghostfile has no TURN relay, so it uses no bandwidth for files. When both people are behind strict firewalls (some corporate or mobile networks), the direct connection fails and the page says so. Trying from another network, such as a phone hotspot, usually works.
 - **Big files.** Chrome and Edge ask where to save and write straight to disk, with no size limit. Firefox and Safari build the file in memory before saving it, so the page warns above 2 GB.
 - **MKV films**: the player lists the audio tracks (VF, VO…) and subtitles of MKV files and lets you switch. Sound in AC-3, E-AC-3 (Dolby Digital Plus), DTS or TrueHD, which browsers cannot play, is decoded in the page by FFmpeg compiled to WebAssembly (`vendor/ghost-audio.*`, about 1 MB, loaded only when needed). Only the chosen audio track travels, a few seconds ahead of the picture. Text subtitles (SRT, ASS/SSA, WebVTT) are supported; image subtitles (PGS, VobSub) are not yet.

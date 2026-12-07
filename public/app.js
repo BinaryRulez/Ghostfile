@@ -15,7 +15,15 @@
     return Array.from(bytes, (b) => alphabet[b % alphabet.length]).join('');
   }
 
-  function formatBytes(bytes) {
+  const IS_MAC = /Mac/i.test(navigator.platform || navigator.userAgent || '');
+
+  // On macOS 15+, a browser needs the "Local Network" permission for direct connections.
+  function failureText(reason) {
+    const text = t(`failed_${reason}`);
+    return reason === 'direct' && IS_MAC ? `${text} ${t('mac_local_network')}` : text;
+  }
+
+    function formatBytes(bytes) {
     if (!Number.isFinite(bytes)) return '';
     const units = ['B', 'KB', 'MB', 'GB', 'TB'];
     let i = 0;
@@ -525,7 +533,7 @@
     if (p.error) text = p.error;
     else if (mediaStatus) text = mediaStatus;
     else if (!r) text = state.myFiles.has(p.file.fileId) ? t('player_local') : t('player_connecting', { nick });
-    else if (r.state === 'failed') text = t(`failed_${r.reason}`);
+    else if (r.state === 'failed') text = failureText(r.reason);
     else if (r.state === 'queued') text = t('player_queued', { nick });
     else if (r.state === 'connecting') text = t('player_connecting', { nick });
     else if (r.state === 'streaming') text = t('player_streaming', { nick, speed: formatSpeed(r.bytesPerSecond) });
@@ -600,7 +608,7 @@
         break;
       case 'failed':
         if (d.reason === 'cancelled') return null;
-        box.append(el('span', { class: 'error', text: t(`failed_${d.reason}`) }));
+        box.append(el('span', { class: 'error', text: failureText(d.reason) }));
         break;
       default:
         break;

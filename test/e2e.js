@@ -19,9 +19,18 @@ const BACKEND = process.argv[2] === 'php' ? 'php' : 'node';
 const SIZE = 6 * 1024 * 1024 + 123; // not a multiple of the chunk size
 
 // Dominant frequency of some samples, by counting zero crossings.
+// Counts a crossing only when the signal goes past ±0.05 of the peak (codec noise is ignored).
 const FREQUENCY_JS = `(samples, rate) => {
+  let peak = 0;
+  for (const x of samples) peak = Math.max(peak, Math.abs(x));
+  const h = peak * 0.05;
+  let state = 0;
   let crossings = 0;
-  for (let i = 1; i < samples.length; i++) if ((samples[i - 1] < 0) !== (samples[i] < 0)) crossings++;
+  for (const x of samples) {
+    const next = x > h ? 1 : x < -h ? -1 : state;
+    if (state && next !== state) crossings++;
+    state = next;
+  }
   return crossings / 2 / (samples.length / rate);
 }`;
 

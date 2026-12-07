@@ -2,6 +2,13 @@
 
 All notable changes to Ghostfile are listed here. Versions follow [Semantic Versioning](https://semver.org/).
 
+## [1.3.0] - 2026-12-07
+
+- **Sound for every MKV.** AC-3, E-AC-3 (Dolby Digital Plus, Atmos core), DTS and TrueHD tracks, which browsers cannot play, are decoded in the page by FFmpeg's decoders compiled to WebAssembly (`vendor/ghost-audio.*`, about 1.1 MB, LGPL, loaded only when needed). Other codecs use the browser's own decoder (WebCodecs).
+- **Audio track choice** (VF, VO…) under the player. Only the chosen track is sent, a few seconds ahead of the picture, and kept in step with it (pause, seek, speed).
+- **Subtitles**: SRT, ASS/SSA and WebVTT tracks of MKV files can be picked under the player. Forced subtitles in your language are on by default. Image subtitles (PGS, VobSub) are listed but not supported yet.
+- The sender reads the MKV's structure itself (`mkv.js`), so the viewer never downloads the other tracks.
+
 ## [1.2.0] - 2026-12-07
 
 - **Video player.** Videos shared in a room get a **Watch** button. The video plays while it is still on the sender's computer: a service worker turns the player's byte-range requests into WebRTC requests to the sender, so playback starts right away and seeking works.

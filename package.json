@@ -1,6 +1,6 @@
 {
   "name": "ghostfile",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "description": "Share files browser to browser in rooms. Nothing is uploaded: the server only introduces the browsers to each other. Runs on Node.js or on plain PHP hosting.",
   "license": "MIT",
   "private": true,

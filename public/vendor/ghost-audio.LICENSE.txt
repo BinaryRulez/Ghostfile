@@ -1,0 +1,6 @@
+ghost-audio.js and ghost-audio.wasm contain FFmpeg's audio decoders
+(https://ffmpeg.org), licensed under the GNU Lesser General Public License
+version 2.1 or later: https://www.gnu.org/licenses/old-licenses/lgpl-2.1.html
+
+Source: FFmpeg n7.1.1, https://github.com/FFmpeg/FFmpeg/tree/n7.1.1
+Build script and wrapper: tools/decoder/ in https://github.com/BinaryRulez/Ghostfile

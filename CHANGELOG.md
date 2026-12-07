@@ -1,0 +1,19 @@
+# Changelog
+
+All notable changes to Ghostfile are listed here. Versions follow [Semantic Versioning](https://semver.org/).
+
+## [1.0.0] - 2026-12-07
+
+First release.
+
+- Home page with a single "Create a room" button. The creator is the room's owner (secret token kept in the browser).
+- Rooms reachable at `/s/<id>`, 10-character random id; copy-link button.
+- Random editable nickname, live list of people and files.
+- Drag and drop (or "Add") announces files without reading or uploading them.
+- Downloads go browser to browser over WebRTC data channels (64 KiB chunks, flow control), with progress and speed on both sides.
+- Chrome and Edge write straight to disk (`showSaveFilePicker`); other browsers build the file in memory, with a warning above 2 GB.
+- Each sender serves at most 3 downloads at a time; others wait in a queue.
+- Owner can remove any file, remove a person (24 h ban for that browser) and close the room.
+- No TURN relay: when a direct connection is impossible, the page says so clearly.
+- Rate limits: 10 rooms per hour per IP, 50 messages per second per connection, 100 people per room.
+- Interface in English and French.

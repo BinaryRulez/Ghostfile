@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Ghostfile</title>
+  <meta name="description" content="Share files browser to browser. Nothing is uploaded.">
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/style.css">
+  <script src="/i18n.js" defer></script>
+  <script src="/transfer.js" defer></script>
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="/"><img src="/favicon.svg" alt="" width="28" height="28"> Ghostfile</a>
+    <div class="me" id="me" hidden>
+      <span class="muted" data-i18n="you_are"></span>
+      <button class="nick" id="nick-button" type="button" data-i18n-title="rename_hint"></button>
+      <input class="nick-input" id="nick-input" maxlength="32" hidden>
+    </div>
+  </header>
+
+  <main>
+    <!-- Home -->
+    <section id="home" class="home" hidden>
+      <h1 data-i18n="home_title"></h1>
+      <p class="lead" data-i18n="home_lead"></p>
+      <button class="primary big" id="create-room" type="button" data-i18n="create_room"></button>
+      <p class="error" id="home-error" role="alert" hidden></p>
+      <ol class="steps">
+        <li data-i18n="home_step1"></li>
+        <li data-i18n="home_step2"></li>
+        <li data-i18n="home_step3"></li>
+      </ol>
+    </section>
+
+    <!-- Room -->
+    <section id="room" class="room" hidden>
+      <div class="share card">
+        <div class="share-row">
+          <input id="room-link" class="link" readonly aria-label="Room link">
+          <button class="primary" id="copy-link" type="button" data-i18n="copy_link"></button>
+        </div>
+        <p class="muted small" id="owner-note" hidden data-i18n="owner_note"></p>
+        <p class="muted small" id="guest-note" hidden data-i18n="guest_note"></p>
+      </div>
+
+      <div class="status" id="status" role="status" hidden></div>
+
+      <div class="layout">
+        <div class="files card">
+          <div class="card-head">
+            <h2 data-i18n="files"></h2>
+            <button id="add-files" type="button" data-i18n="add_files"></button>
+            <input id="file-input" type="file" multiple hidden>
+          </div>
+          <div class="dropzone" id="dropzone" data-i18n="drop_here"></div>
+          <ul class="file-list" id="file-list"></ul>
+          <p class="muted small" data-i18n="files_note"></p>
+        </div>
+
+        <aside class="peers card">
+          <h2><span data-i18n="people"></span> <span class="count" id="peer-count"></span></h2>
+          <ul class="peer-list" id="peer-list"></ul>
+          <button class="danger" id="close-room" type="button" hidden data-i18n="close_room"></button>
+        </aside>
+      </div>
+    </section>
+
+    <!-- Fatal error (room missing, closed, kicked) -->
+    <section id="fatal" class="fatal" hidden>
+      <h1 id="fatal-title"></h1>
+      <p id="fatal-text"></p>
+      <a class="button primary" href="/" data-i18n="back_home"></a>
+    </section>
+  </main>
+
+  <div class="drop-overlay" id="drop-overlay" hidden><span data-i18n="drop_overlay"></span></div>
+  <noscript><p class="error">Ghostfile needs JavaScript.</p></noscript>
+</body>
+</html>

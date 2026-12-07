@@ -1,0 +1,532 @@
+'use strict';
+
+(function () {
+  const { t, apply } = window.I18N;
+  const { Receiver, SenderPool } = window.GhostTransfer;
+  const $ = (id) => document.getElementById(id);
+
+  const LARGE_BLOB_LIMIT = 2 * 1024 * 1024 * 1024;
+
+  // ------------------------------------------------------------ helpers
+
+  function randomId(length = 16) {
+    const bytes = crypto.getRandomValues(new Uint8Array(length));
+    const alphabet = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
+    return Array.from(bytes, (b) => alphabet[b % alphabet.length]).join('');
+  }
+
+  function formatBytes(bytes) {
+    if (!Number.isFinite(bytes)) return '';
+    const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+    let i = 0;
+    let n = bytes;
+    while (n >= 1000 && i < units.length - 1) { n /= 1000; i++; }
+    return `${n.toLocaleString(undefined, { maximumFractionDigits: n < 10 && i > 0 ? 1 : 0 })} ${units[i]}`;
+  }
+
+  const formatSpeed = (bps) => `${formatBytes(bps || 0)}/s`;
+  const pct = (part, total) => (total > 0 ? Math.floor((part / total) * 100) : 100);
+
+  function el(tag, attrs = {}, children = []) {
+    const node = document.createElement(tag);
+    for (const [k, v] of Object.entries(attrs)) {
+      if (v === undefined || v === null || v === false) continue;
+      if (k === 'text') node.textContent = v;
+      else if (k === 'class') node.className = v;
+      else if (k.startsWith('on')) node.addEventListener(k.slice(2), v);
+      else node.setAttribute(k, v === true ? '' : v);
+    }
+    for (const c of [].concat(children)) if (c) node.append(c);
+    return node;
+  }
+
+  const store = {
+    get(key) { try { return localStorage.getItem(key); } catch { return null; } },
+    set(key, value) { try { localStorage.setItem(key, value); } catch { /* private mode */ } },
+  };
+
+  function clientId() {
+    let id = store.get('ghostfile:client');
+    if (!id) { id = randomId(16); store.set('ghostfile:client', id); }
+    return id;
+  }
+
+  function nickname() {
+    let nick = store.get('ghostfile:nick');
+    if (!nick) {
+      const animals = t('animals');
+      nick = `${animals[Math.floor(Math.random() * animals.length)]}-${10 + Math.floor(Math.random() * 90)}`;
+      store.set('ghostfile:nick', nick);
+    }
+    return nick;
+  }
+
+  function show(sectionId) {
+    for (const id of ['home', 'room', 'fatal']) $(id).hidden = id !== sectionId;
+  }
+
+  function fatal(code) {
+    const known = ['room_not_found', 'room_closed', 'kicked', 'room_full'];
+    const key = known.includes(code) ? code : 'room_not_found';
+    $('fatal-title').textContent = t(`error_${key}`);
+    $('fatal-text').textContent = t(`error_${key}_text`);
+    $('me').hidden = true;
+    show('fatal');
+    state.stopped = true;
+    if (state.ws) state.ws.close();
+  }
+
+  // ------------------------------------------------------------ home
+
+  function initHome() {
+    show('home');
+    $('create-room').addEventListener('click', async () => {
+      const button = $('create-room');
+      button.disabled = true;
+      $('home-error').hidden = true;
+      try {
+        const res = await fetch('/api/rooms', { method: 'POST' });
+        if (!res.ok) throw new Error(res.status === 429 ? 'rate_limited' : 'generic');
+        const { roomId, ownerToken } = await res.json();
+        store.set(`ghostfile:owner:${roomId}`, ownerToken);
+        location.assign(`/s/${roomId}`);
+      } catch (err) {
+        $('home-error').textContent = t(err.message === 'rate_limited' ? 'error_rate_limited' : 'error_generic');
+        $('home-error').hidden = false;
+        button.disabled = false;
+      }
+    });
+  }
+
+  // ------------------------------------------------------------ room state
+
+  const state = {
+    roomId: null,
+    ws: null,
+    peerId: null,
+    isOwner: false,
+    nick: null,
+    peers: new Map(), // peerId -> { peerId, nick, isOwner }
+    files: new Map(), // fileId -> { fileId, name, size, mime, ownerPeerId }
+    myFiles: new Map(), // fileId -> File
+    downloads: new Map(), // fileId -> Receiver (latest)
+    iceServers: [{ urls: 'stun:stun.l.google.com:19302' }],
+    retry: 0,
+    stopped: false,
+  };
+
+  const senders = new SenderPool({
+    iceServers: () => state.iceServers,
+    signal: (to, transferId, fileId, data) => wsSend({ type: 'signal', to, transferId, fileId, data }),
+    getFile: (fileId) => state.myFiles.get(fileId),
+    onUpdate: () => scheduleRender(),
+  });
+
+  function wsSend(message) {
+    if (state.ws && state.ws.readyState === WebSocket.OPEN) state.ws.send(JSON.stringify(message));
+  }
+
+  function connect() {
+    const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+    const ws = new WebSocket(`${proto}://${location.host}/ws`);
+    state.ws = ws;
+    ws.addEventListener('open', () => {
+      wsSend({
+        type: 'join',
+        roomId: state.roomId,
+        nick: state.nick,
+        clientId: clientId(),
+        ownerToken: store.get(`ghostfile:owner:${state.roomId}`) || undefined,
+      });
+    });
+    ws.addEventListener('message', (e) => {
+      let msg;
+      try { msg = JSON.parse(e.data); } catch { return; }
+      onServerMessage(msg);
+    });
+    ws.addEventListener('close', (e) => {
+      if (state.stopped) return;
+      if ([4000, 4003, 4004, 4008].includes(e.code)) return; // fatal, handled by the error message
+      setStatus(t('reconnecting'));
+      const delay = Math.min(10000, 500 * 2 ** state.retry++);
+      setTimeout(connect, delay);
+    });
+  }
+
+  function onServerMessage(msg) {
+    switch (msg.type) {
+      case 'welcome': {
+        state.retry = 0;
+        setStatus(null);
+        state.peerId = msg.peerId;
+        state.isOwner = msg.isOwner;
+        state.peers = new Map(msg.peers.map((p) => [p.peerId, p]));
+        state.files = new Map(msg.files.map((f) => [f.fileId, f]));
+        // After a reconnection, announce our files again.
+        for (const [fileId, file] of state.myFiles) announce(fileId, file);
+        renderShare();
+        break;
+      }
+      case 'peer_joined':
+        state.peers.set(msg.peerId, { peerId: msg.peerId, nick: msg.nick, isOwner: msg.isOwner });
+        break;
+      case 'peer_left':
+        state.peers.delete(msg.peerId);
+        for (const [id, f] of state.files) if (f.ownerPeerId === msg.peerId) state.files.delete(id);
+        senders.peerLeft(msg.peerId);
+        break;
+      case 'peer_renamed': {
+        const p = state.peers.get(msg.peerId);
+        if (p) p.nick = msg.nick;
+        break;
+      }
+      case 'file_added':
+        state.files.set(msg.fileId, msg);
+        break;
+      case 'file_removed':
+        state.files.delete(msg.fileId);
+        if (state.myFiles.delete(msg.fileId)) senders.fileRemoved(msg.fileId);
+        break;
+      case 'signal':
+        onSignal(msg);
+        break;
+      case 'error':
+        if (['room_not_found', 'room_closed', 'kicked', 'room_full'].includes(msg.code)) fatal(msg.code);
+        else console.warn('Ghostfile:', msg.code, msg.message);
+        break;
+      default:
+        break;
+    }
+    scheduleRender();
+  }
+
+  function onSignal(msg) {
+    const data = msg.data || {};
+    const download = [...state.downloads.values()].find((d) => d.transferId === msg.transferId);
+    if (download) {
+      if (download.file.ownerPeerId === msg.from) download.onSignal(data);
+      return;
+    }
+    senders.onSignal(msg.from, msg.transferId, msg.fileId, data);
+  }
+
+  // ------------------------------------------------------------ actions
+
+  function announce(fileId, file) {
+    wsSend({ type: 'announce', fileId, name: file.name || 'file', size: file.size, mime: file.type || '' });
+  }
+
+  function addFiles(fileList) {
+    for (const file of fileList) {
+      // Folders dropped in some browsers show up as zero-byte entries without a type; skip them.
+      if (!file || (file.size === 0 && file.type === '' && !file.name.includes('.'))) continue;
+      const fileId = randomId(12);
+      state.myFiles.set(fileId, file);
+      announce(fileId, file);
+    }
+  }
+
+  async function download(file) {
+    const previous = state.downloads.get(file.fileId);
+    if (previous && !previous.isFinished()) return;
+
+    // Ask for the destination first: the save dialog needs the click's user activation.
+    let writable = null;
+    let warning = null;
+    if (typeof window.showSaveFilePicker === 'function') {
+      try {
+        const handle = await window.showSaveFilePicker({ suggestedName: file.name });
+        writable = await handle.createWritable();
+      } catch (err) {
+        if (err && err.name === 'AbortError') return;
+        writable = null;
+      }
+    }
+    if (!writable && file.size > LARGE_BLOB_LIMIT) warning = t('big_file_warning');
+
+    const receiver = new Receiver({
+      file,
+      transferId: randomId(16),
+      iceServers: state.iceServers,
+      writable,
+      signal: (data) => wsSend({ type: 'signal', to: file.ownerPeerId, transferId: receiver.transferId, fileId: file.fileId, data }),
+      onUpdate: () => scheduleRender(),
+    });
+    receiver.warning = warning;
+    state.downloads.set(file.fileId, receiver);
+    scheduleRender();
+    try {
+      await receiver.start();
+    } catch {
+      receiver.fail('direct');
+    }
+  }
+
+  function removeFile(file) {
+    if (file.ownerPeerId === state.peerId) {
+      state.myFiles.delete(file.fileId);
+      senders.fileRemoved(file.fileId);
+      wsSend({ type: 'unannounce', fileId: file.fileId });
+    } else if (state.isOwner) {
+      wsSend({ type: 'remove_file', fileId: file.fileId });
+    }
+  }
+
+  // ------------------------------------------------------------ rendering
+
+  let renderPending = false;
+  function scheduleRender() {
+    if (renderPending) return;
+    renderPending = true;
+    requestAnimationFrame(() => {
+      renderPending = false;
+      render();
+    });
+  }
+
+  function setStatus(text) {
+    $('status').hidden = !text;
+    $('status').textContent = text || '';
+  }
+
+  function renderShare() {
+    $('room-link').value = `${location.origin}/s/${state.roomId}`;
+    $('owner-note').hidden = !state.isOwner;
+    $('guest-note').hidden = state.isOwner;
+    $('close-room').hidden = !state.isOwner;
+  }
+
+  function peerNick(peerId) {
+    const p = state.peers.get(peerId);
+    return p ? p.nick : t('unknown');
+  }
+
+  function progressBar(value) {
+    return el('div', { class: 'progress' }, el('div', { class: 'bar', style: `width:${Math.min(100, value)}%` }));
+  }
+
+  function downloadStatus(d) {
+    if (!d) return null;
+    const box = el('div', { class: `transfer ${d.state}` });
+    switch (d.state) {
+      case 'connecting':
+        box.append(el('span', { text: t('connecting') }), progressBar(0));
+        break;
+      case 'queued':
+        box.append(el('span', { text: t('queued') }), progressBar(0));
+        break;
+      case 'receiving':
+      case 'saving':
+        box.append(
+          el('span', { text: t('receiving', { pct: pct(d.received, d.file.size), speed: formatSpeed(d.bytesPerSecond) }) }),
+          progressBar(pct(d.received, d.file.size)),
+        );
+        break;
+      case 'done':
+        box.append(el('span', { class: 'ok', text: `✓ ${t('saved')}` }));
+        break;
+      case 'failed':
+        if (d.reason === 'cancelled') return null;
+        box.append(el('span', { class: 'error', text: t(`failed_${d.reason}`) }));
+        break;
+      default:
+        break;
+    }
+    if (d.warning && !d.isFinished()) box.append(el('p', { class: 'warning small', text: d.warning }));
+    return box;
+  }
+
+  function uploadStatuses(fileId) {
+    const items = [];
+    for (const s of senders.transfers.values()) {
+      if (s.fileId !== fileId) continue;
+      const nick = peerNick(s.peerId);
+      if (s.state === 'queued') items.push(el('div', { class: 'transfer queued' }, el('span', { text: t('sending_queued', { nick }) })));
+      else if (s.state === 'connecting' || s.state === 'sending') {
+        items.push(el('div', { class: 'transfer sending' }, [
+          el('span', { text: t('sending', { nick, pct: pct(s.sent, s.file.size), speed: formatSpeed(s.bytesPerSecond) }) }),
+          progressBar(pct(s.sent, s.file.size)),
+        ]));
+      } else if (s.state === 'done') {
+        items.push(el('div', { class: 'transfer done' }, el('span', { class: 'ok', text: `✓ ${t('sent', { nick })}` })));
+      }
+    }
+    return items;
+  }
+
+  function renderFiles() {
+    const list = $('file-list');
+    list.replaceChildren();
+    const files = [...state.files.values()];
+    if (!files.length) {
+      list.append(el('li', { class: 'empty muted', text: t('no_files') }));
+      return;
+    }
+    for (const file of files) {
+      const mine = file.ownerPeerId === state.peerId;
+      const d = state.downloads.get(file.fileId);
+      const busy = d && !d.isFinished();
+      const actions = el('div', { class: 'actions' });
+      if (!mine) {
+        if (busy) actions.append(el('button', { type: 'button', text: t('cancel'), onclick: () => d.cancel() }));
+        else actions.append(el('button', { type: 'button', class: 'primary', text: t('download'), 'data-file': file.fileId, onclick: () => download(file) }));
+      }
+      if (mine || state.isOwner) actions.append(el('button', { type: 'button', class: 'ghost', text: t('remove'), onclick: () => removeFile(file) }));
+
+      list.append(el('li', { class: 'file' }, [
+        el('div', { class: 'file-main' }, [
+          el('div', { class: 'file-name', text: file.name, title: file.name }),
+          el('div', { class: 'file-meta muted small' }, [
+            el('span', { text: formatBytes(file.size) }),
+            el('span', { text: '·' }),
+            el('span', { text: mine ? t('shared_by_you') : t('shared_by', { nick: peerNick(file.ownerPeerId) }) }),
+            el('span', { class: 'online', title: t('online') }, el('span', { class: 'dot' })),
+          ]),
+          downloadStatus(d),
+          ...(mine ? uploadStatuses(file.fileId) : []),
+        ]),
+        actions,
+      ]));
+    }
+  }
+
+  function renderPeers() {
+    const list = $('peer-list');
+    list.replaceChildren();
+    const peers = [...state.peers.values()].sort((a, b) => (b.isOwner - a.isOwner) || a.nick.localeCompare(b.nick));
+    $('peer-count').textContent = String(peers.length);
+    for (const p of peers) {
+      const me = p.peerId === state.peerId;
+      list.append(el('li', { class: 'peer' }, [
+        el('span', { class: 'dot' }),
+        el('span', { class: 'peer-nick', text: p.nick }),
+        me ? el('span', { class: 'tag', text: t('you') }) : null,
+        p.isOwner ? el('span', { class: 'tag owner', text: t('owner') }) : null,
+        state.isOwner && !me ? el('button', { type: 'button', class: 'ghost small', text: t('kick'), onclick: () => wsSend({ type: 'kick', peerId: p.peerId }) }) : null,
+      ]));
+    }
+  }
+
+  function render() {
+    if (state.stopped) return;
+    $('nick-button').textContent = state.nick;
+    renderFiles();
+    renderPeers();
+  }
+
+  // ------------------------------------------------------------ room setup
+
+  function initNickEditor() {
+    const button = $('nick-button');
+    const input = $('nick-input');
+    button.addEventListener('click', () => {
+      input.value = state.nick;
+      button.hidden = true;
+      input.hidden = false;
+      input.focus();
+      input.select();
+    });
+    const commit = (save) => {
+      if (input.hidden) return;
+      const value = input.value.trim().slice(0, 32);
+      if (save && value && value !== state.nick) {
+        state.nick = value;
+        store.set('ghostfile:nick', value);
+        wsSend({ type: 'rename', nick: value });
+      }
+      input.hidden = true;
+      button.hidden = false;
+      render();
+    };
+    input.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') commit(true);
+      if (e.key === 'Escape') commit(false);
+    });
+    input.addEventListener('blur', () => commit(true));
+  }
+
+  function initDragAndDrop() {
+    const overlay = $('drop-overlay');
+    let depth = 0;
+    const hasFiles = (e) => e.dataTransfer && [...e.dataTransfer.types].includes('Files');
+    window.addEventListener('dragenter', (e) => {
+      if (!hasFiles(e)) return;
+      e.preventDefault();
+      depth++;
+      overlay.hidden = false;
+    });
+    window.addEventListener('dragover', (e) => {
+      if (!hasFiles(e)) return;
+      e.preventDefault();
+      e.dataTransfer.dropEffect = 'copy';
+    });
+    window.addEventListener('dragleave', (e) => {
+      if (!hasFiles(e)) return;
+      depth = Math.max(0, depth - 1);
+      if (!depth) overlay.hidden = true;
+    });
+    window.addEventListener('drop', (e) => {
+      if (!hasFiles(e)) return;
+      e.preventDefault();
+      depth = 0;
+      overlay.hidden = true;
+      addFiles(e.dataTransfer.files);
+    });
+    $('dropzone').addEventListener('click', () => $('file-input').click());
+    $('add-files').addEventListener('click', () => $('file-input').click());
+    $('file-input').addEventListener('change', (e) => {
+      addFiles(e.target.files);
+      e.target.value = '';
+    });
+  }
+
+  async function initRoom(roomId) {
+    state.roomId = roomId;
+    state.nick = nickname();
+    show('room');
+    $('me').hidden = false;
+    renderShare();
+    render();
+    initNickEditor();
+    initDragAndDrop();
+
+    $('copy-link').addEventListener('click', async () => {
+      const link = $('room-link').value;
+      try {
+        await navigator.clipboard.writeText(link);
+      } catch {
+        $('room-link').select();
+        document.execCommand('copy');
+      }
+      $('copy-link').textContent = t('link_copied');
+      setTimeout(() => { $('copy-link').textContent = t('copy_link'); }, 2000);
+    });
+    $('room-link').addEventListener('focus', (e) => e.target.select());
+    $('close-room').addEventListener('click', () => {
+      if (window.confirm(t('close_room_confirm'))) wsSend({ type: 'close_room' });
+    });
+    window.addEventListener('beforeunload', (e) => {
+      if (senders.hasActive()) {
+        e.preventDefault();
+        e.returnValue = t('sending_warning');
+      }
+    });
+
+    try {
+      const res = await fetch('/api/config');
+      const config = await res.json();
+      if (Array.isArray(config.iceServers)) state.iceServers = config.iceServers;
+    } catch { /* keep the default STUN server */ }
+    connect();
+  }
+
+  // ------------------------------------------------------------ boot
+
+  apply(document);
+  const match = location.pathname.match(/^\/s\/([A-Za-z0-9]{1,40})\/?$/);
+  if (match) initRoom(match[1]);
+  else initHome();
+
+  // Exposed for automated tests only.
+  window.__ghostfile = { state, senders };
+})();

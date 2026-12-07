@@ -1,0 +1,428 @@
+'use strict';
+
+// WebRTC file transfer, one RTCPeerConnection per download.
+//
+// The receiver creates the connection and the data channel and sends the offer.
+// The sender answers, sends a JSON header, then the file in 64 KiB chunks with
+// flow control on bufferedAmount. The receiver sends "done" once every byte has
+// been written, and both sides close.
+//
+// Signaling messages (the `data` field of a `signal` message) are one of:
+//   { sdp }        offer or answer
+//   { candidate }  ICE candidate
+//   { queued }     sender is busy, the offer waits in its queue
+//   { error }      sender refuses ("gone")
+//   { cancel }     receiver gave up
+(function () {
+  const CHUNK_SIZE = 64 * 1024;
+  const HIGH_WATER = 1024 * 1024;
+  const LOW_WATER = 256 * 1024;
+  const CONNECT_TIMEOUT_MS = 25 * 1000;
+  const MAX_ACTIVE_SENDS = 3;
+
+  function speedTracker() {
+    const samples = [];
+    return (bytes) => {
+      const now = performance.now();
+      samples.push([now, bytes]);
+      while (samples.length > 2 && now - samples[0][0] > 3000) samples.shift();
+      const [t0, b0] = samples[0];
+      return now > t0 ? ((bytes - b0) * 1000) / (now - t0) : 0;
+    };
+  }
+
+  // ---------------------------------------------------------------- Receiver
+
+  class Receiver {
+    /**
+     * @param {object} opts
+     * @param {object} opts.file        { fileId, name, size, mime, ownerPeerId }
+     * @param {string} opts.transferId
+     * @param {RTCIceServer[]} opts.iceServers
+     * @param {(data: object) => void} opts.signal   sends signaling data to the sender
+     * @param {FileSystemWritableFileStream|null} opts.writable  stream to write to, or null to build a Blob
+     * @param {(state: object) => void} opts.onUpdate
+     */
+    constructor(opts) {
+      Object.assign(this, opts);
+      this.received = 0;
+      this.chunks = [];
+      this.header = null;
+      this.state = 'connecting';
+      this.pendingCandidates = [];
+      this.remoteSet = false;
+      this.writeChain = Promise.resolve();
+      this.speed = speedTracker();
+    }
+
+    async start() {
+      const pc = (this.pc = new RTCPeerConnection({ iceServers: this.iceServers }));
+      const dc = (this.dc = pc.createDataChannel('file', { ordered: true }));
+      dc.binaryType = 'arraybuffer';
+      pc.onicecandidate = (e) => {
+        if (e.candidate) this.signal({ candidate: e.candidate.toJSON() });
+      };
+      pc.onconnectionstatechange = () => {
+        if (pc.connectionState === 'failed') this.fail(this.header ? 'interrupted' : 'direct');
+      };
+      dc.onmessage = (e) => this.onMessage(e.data);
+      dc.onclose = () => {
+        if (this.state === 'connecting' || this.state === 'receiving' || this.state === 'queued') {
+          this.fail(this.header ? 'interrupted' : 'direct');
+        }
+      };
+      dc.onopen = () => clearTimeout(this.timer);
+      const offer = await pc.createOffer();
+      await pc.setLocalDescription(offer);
+      this.signal({ sdp: pc.localDescription.toJSON() });
+      this.armTimeout();
+      this.emit();
+    }
+
+    armTimeout() {
+      clearTimeout(this.timer);
+      this.timer = setTimeout(() => {
+        if (!this.dc || this.dc.readyState !== 'open') this.fail('direct');
+      }, CONNECT_TIMEOUT_MS);
+    }
+
+    async onSignal(data) {
+      if (this.isFinished()) return;
+      if (data.queued) {
+        clearTimeout(this.timer);
+        this.state = 'queued';
+        this.emit();
+        return;
+      }
+      if (data.error) return this.fail(data.error === 'gone' ? 'gone' : 'interrupted');
+      if (data.sdp) {
+        if (this.state === 'queued') this.state = 'connecting';
+        this.armTimeout();
+        await this.pc.setRemoteDescription(data.sdp);
+        this.remoteSet = true;
+        for (const c of this.pendingCandidates) await this.addCandidate(c);
+        this.pendingCandidates = [];
+        this.emit();
+        return;
+      }
+      if (data.candidate) {
+        if (this.remoteSet) await this.addCandidate(data.candidate);
+        else this.pendingCandidates.push(data.candidate);
+      }
+    }
+
+    async addCandidate(candidate) {
+      try { await this.pc.addIceCandidate(candidate); } catch { /* stale candidate, ignore */ }
+    }
+
+    onMessage(data) {
+      if (this.isFinished()) return;
+      if (typeof data === 'string') {
+        let msg;
+        try { msg = JSON.parse(data); } catch { return; }
+        if (msg.error) return this.fail(msg.error === 'read' ? 'read' : 'interrupted');
+        if (msg.name !== undefined && !this.header) {
+          this.header = msg;
+          this.state = 'receiving';
+          this.emit();
+          if (this.received >= this.file.size) this.finish();
+        }
+        return;
+      }
+      const chunk = new Uint8Array(data);
+      this.received += chunk.byteLength;
+      if (this.writable) {
+        const writable = this.writable;
+        this.writeChain = this.writeChain.then(() => writable.write(chunk));
+        this.writeChain.catch(() => this.fail('write'));
+      } else {
+        this.chunks.push(chunk);
+      }
+      this.bytesPerSecond = this.speed(this.received);
+      this.emitThrottled();
+      if (this.header && this.received >= this.file.size) this.finish();
+    }
+
+    async finish() {
+      if (this.state !== 'receiving') return;
+      this.state = 'saving';
+      try {
+        if (this.writable) {
+          await this.writeChain;
+          await this.writable.close();
+        } else {
+          const blob = new Blob(this.chunks, { type: this.file.mime || 'application/octet-stream' });
+          this.chunks = [];
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement('a');
+          a.href = url;
+          a.download = this.file.name;
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+          setTimeout(() => URL.revokeObjectURL(url), 60 * 1000);
+        }
+      } catch {
+        return this.fail('write');
+      }
+      try { this.dc.send('done'); } catch { /* sender already gone */ }
+      this.state = 'done';
+      this.emit();
+      setTimeout(() => this.pc.close(), 1000);
+    }
+
+    cancel() {
+      if (this.isFinished()) return;
+      this.signal({ cancel: true });
+      this.fail('cancelled');
+    }
+
+    fail(reason) {
+      if (this.isFinished()) return;
+      clearTimeout(this.timer);
+      this.state = 'failed';
+      this.reason = reason;
+      this.chunks = [];
+      if (this.writable) this.writable.abort().catch(() => {});
+      try { this.pc.close(); } catch { /* already closed */ }
+      this.emit();
+    }
+
+    isFinished() {
+      return this.state === 'done' || this.state === 'failed';
+    }
+
+    emitThrottled() {
+      const now = performance.now();
+      if (!this.lastEmit || now - this.lastEmit > 150) this.emit();
+    }
+
+    emit() {
+      this.lastEmit = performance.now();
+      this.onUpdate(this);
+    }
+  }
+
+  // ------------------------------------------------------------------ Sender
+
+  class SenderPool {
+    /**
+     * @param {object} opts
+     * @param {() => RTCIceServer[]} opts.iceServers
+     * @param {(to: string, transferId: string, fileId: string, data: object) => void} opts.signal
+     * @param {(fileId: string) => File|undefined} opts.getFile
+     * @param {(transfer: Sender) => void} opts.onUpdate
+     */
+    constructor(opts) {
+      Object.assign(this, opts);
+      this.transfers = new Map(); // transferId -> Sender
+      this.queue = [];
+    }
+
+    activeCount() {
+      let n = 0;
+      for (const t of this.transfers.values()) if (t.state === 'connecting' || t.state === 'sending') n++;
+      return n;
+    }
+
+    hasActive() {
+      for (const t of this.transfers.values()) if (!t.isFinished()) return true;
+      return false;
+    }
+
+    onSignal(from, transferId, fileId, data) {
+      let transfer = this.transfers.get(transferId);
+      if (transfer && transfer.peerId !== from) return; // someone else's transfer id
+      if (!transfer) {
+        if (!data.sdp || data.sdp.type !== 'offer') return;
+        const file = this.getFile(fileId);
+        if (!file) {
+          this.signal(from, transferId, fileId, { error: 'gone' });
+          return;
+        }
+        transfer = new Sender({ pool: this, peerId: from, transferId, fileId, file });
+        this.transfers.set(transferId, transfer);
+        transfer.offer = data.sdp;
+        if (this.activeCount() >= MAX_ACTIVE_SENDS) {
+          transfer.state = 'queued';
+          this.queue.push(transfer);
+          this.signal(from, transferId, fileId, { queued: true });
+          transfer.emit();
+        } else {
+          transfer.start();
+        }
+        return;
+      }
+      if (data.cancel) return transfer.fail('cancelled');
+      if (data.candidate) transfer.onCandidate(data.candidate);
+    }
+
+    peerLeft(peerId) {
+      for (const t of this.transfers.values()) if (t.peerId === peerId && !t.isFinished()) t.fail('interrupted');
+    }
+
+    fileRemoved(fileId) {
+      for (const t of [...this.queue]) if (t.fileId === fileId) t.fail('gone', true);
+    }
+
+    next() {
+      this.queue = this.queue.filter((t) => t.state === 'queued');
+      while (this.queue.length && this.activeCount() < MAX_ACTIVE_SENDS) {
+        const t = this.queue.shift();
+        if (!this.getFile(t.fileId)) { t.fail('gone', true); continue; }
+        t.start();
+      }
+    }
+  }
+
+  class Sender {
+    constructor(opts) {
+      Object.assign(this, opts);
+      this.state = 'queued';
+      this.pendingCandidates = [];
+      this.remoteSet = false;
+      this.sent = 0;
+      this.speed = speedTracker();
+    }
+
+    signal(data) {
+      this.pool.signal(this.peerId, this.transferId, this.fileId, data);
+    }
+
+    async start() {
+      this.state = 'connecting';
+      this.emit();
+      const pc = (this.pc = new RTCPeerConnection({ iceServers: this.pool.iceServers() }));
+      pc.onicecandidate = (e) => {
+        if (e.candidate) this.signal({ candidate: e.candidate.toJSON() });
+      };
+      pc.onconnectionstatechange = () => {
+        if (pc.connectionState === 'failed') this.fail('interrupted');
+      };
+      pc.ondatachannel = (e) => {
+        if (e.channel.label !== 'file' || this.dc) return;
+        this.dc = e.channel;
+        this.dc.binaryType = 'arraybuffer';
+        this.dc.bufferedAmountLowThreshold = LOW_WATER;
+        this.dc.onmessage = (m) => {
+          if (m.data === 'done') this.complete();
+        };
+        this.dc.onclose = () => {
+          if (!this.isFinished()) this.fail('interrupted');
+        };
+        if (this.dc.readyState === 'open') this.pump();
+        else this.dc.onopen = () => this.pump();
+      };
+      this.timer = setTimeout(() => {
+        if (!this.dc || this.dc.readyState !== 'open') this.fail('direct');
+      }, CONNECT_TIMEOUT_MS);
+      try {
+        await pc.setRemoteDescription(this.offer);
+        this.remoteSet = true;
+        for (const c of this.pendingCandidates) await this.addCandidate(c);
+        this.pendingCandidates = [];
+        const answer = await pc.createAnswer();
+        await pc.setLocalDescription(answer);
+        this.signal({ sdp: pc.localDescription.toJSON() });
+      } catch {
+        this.fail('interrupted', true);
+      }
+    }
+
+    async onCandidate(candidate) {
+      if (this.remoteSet) await this.addCandidate(candidate);
+      else this.pendingCandidates.push(candidate);
+    }
+
+    async addCandidate(candidate) {
+      try { await this.pc.addIceCandidate(candidate); } catch { /* ignore */ }
+    }
+
+    waitForLowBuffer() {
+      return new Promise((resolve) => {
+        const dc = this.dc;
+        const done = () => {
+          dc.removeEventListener('bufferedamountlow', done);
+          dc.removeEventListener('close', done);
+          resolve();
+        };
+        dc.addEventListener('bufferedamountlow', done);
+        dc.addEventListener('close', done);
+      });
+    }
+
+    async pump() {
+      clearTimeout(this.timer);
+      this.state = 'sending';
+      this.emit();
+      const dc = this.dc;
+      const file = this.file;
+      dc.send(JSON.stringify({ name: file.name, size: file.size, mime: file.type, chunkSize: CHUNK_SIZE }));
+      this.progressTimer = setInterval(() => this.updateProgress(), 200);
+      let offset = 0;
+      try {
+        while (offset < file.size) {
+          if (dc.readyState !== 'open' || this.isFinished()) return;
+          if (dc.bufferedAmount > HIGH_WATER) {
+            await this.waitForLowBuffer();
+            continue;
+          }
+          const buffer = await file.slice(offset, offset + CHUNK_SIZE).arrayBuffer();
+          if (dc.readyState !== 'open') return;
+          dc.send(buffer);
+          offset += buffer.byteLength;
+          this.handed = offset;
+        }
+      } catch {
+        try { dc.send(JSON.stringify({ error: 'read' })); } catch { /* ignore */ }
+        this.fail('read');
+        return;
+      }
+      this.updateProgress();
+    }
+
+    updateProgress() {
+      if (!this.dc || this.isFinished()) return;
+      // Bytes handed to the channel minus what is still buffered locally.
+      const buffered = this.dc.readyState === 'open' ? this.dc.bufferedAmount : 0;
+      this.sent = Math.max(0, Math.min(this.file.size, (this.handed || 0) - buffered));
+      this.bytesPerSecond = this.speed(this.sent);
+      this.emit();
+    }
+
+    complete() {
+      if (this.isFinished()) return;
+      this.sent = this.file.size;
+      this.state = 'done';
+      this.cleanup();
+      this.emit();
+      this.pool.next();
+    }
+
+    fail(reason, notify) {
+      if (this.isFinished()) return;
+      this.state = 'failed';
+      this.reason = reason;
+      if (notify) this.signal({ error: reason });
+      this.cleanup();
+      this.emit();
+      this.pool.next();
+    }
+
+    cleanup() {
+      clearTimeout(this.timer);
+      clearInterval(this.progressTimer);
+      try { if (this.pc) this.pc.close(); } catch { /* ignore */ }
+    }
+
+    isFinished() {
+      return this.state === 'done' || this.state === 'failed';
+    }
+
+    emit() {
+      this.pool.onUpdate(this);
+    }
+  }
+
+  window.GhostTransfer = { Receiver, SenderPool, CHUNK_SIZE, MAX_ACTIVE_SENDS };
+})();

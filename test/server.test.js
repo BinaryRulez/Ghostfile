@@ -260,3 +260,43 @@ test('rejects invalid announcements and renames', async () => {
     await stop(app);
   }
 });
+
+test('aliases: default word, lookup, change, release', async () => {
+  const words = require('../shared/words.json');
+  const app = await start();
+  try {
+    const { roomId, ownerToken, alias } = await createRoom(app);
+    assert.ok(words.includes(alias), alias);
+    const lookup = async (name) => (await fetch(`${app.base}/api/alias?name=${encodeURIComponent(name)}`)).json();
+    assert.deepEqual(await lookup(alias), { alias, valid: true, available: false, roomId });
+    assert.deepEqual(await lookup('a'), { valid: false, available: false });
+
+    const owner = client(app);
+    const w = await owner.join(roomId, { ownerToken });
+    assert.equal(w.alias, alias);
+    const guest = client(app);
+    await guest.join(roomId);
+    guest.send({ type: 'set_alias', alias: 'hacked' });
+    assert.equal((await guest.next('error')).code, 'forbidden');
+
+    owner.send({ type: 'set_alias', alias: 'Movie-Night' });
+    assert.equal((await guest.next('alias_changed')).alias, 'movie-night');
+    assert.equal((await lookup('movie-night')).roomId, roomId);
+    assert.equal((await lookup(alias)).available, true, 'old alias released');
+
+    const other = await createRoom(app);
+    const otherOwner = client(app);
+    await otherOwner.join(other.roomId, { ownerToken: other.ownerToken });
+    otherOwner.send({ type: 'set_alias', alias: 'movie-night' });
+    assert.equal((await otherOwner.next('error')).code, 'alias_taken');
+    otherOwner.send({ type: 'set_alias', alias: 'no spaces' });
+    assert.equal((await otherOwner.next('error')).code, 'alias_invalid');
+
+    owner.send({ type: 'close_room' });
+    await guest.next('error');
+    assert.equal((await lookup('movie-night')).available, true, 'closing frees the alias');
+    otherOwner.ws.close();
+  } finally {
+    await stop(app);
+  }
+});

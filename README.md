@@ -17,6 +17,7 @@ It runs on **basic PHP shared hosting** (drop a folder by FTP, no database) or a
 
 ## What to know
 
+- **Two links per room.** The *full link* (`?s=<random id>`) works like a password. The *short link* (`?r=<alias>`) is an English word by default, easier to say or type; the owner can change it to any free alias. Short links are easier to guess, so prefer the full link for private rooms.
 - **Keep your tab open.** A file can only be downloaded while the person who dropped it is still in the room. Closing or reloading the tab removes their files from the list.
 - **Mac users**: macOS 15 and later asks each browser for *Local Network* access. Without it, direct connections fail, even on the same network. Turn it on in System Settings › Privacy & Security › Local Network, then restart the browser.
 - **No relay.** Ghostfile has no TURN relay, so it uses no bandwidth for files. When both people are behind strict firewalls (some corporate or mobile networks), the direct connection fails and the page says so. Trying from another network, such as a phone hotspot, usually works.
@@ -136,7 +137,7 @@ location / {
                          the file itself, 64 KiB chunks
 ```
 
-- Creating a room returns `roomId` and a secret `ownerToken` (stored hashed on the server). The room link is `<site>/?s=<roomId>`.
+- Creating a room returns `roomId`, a secret `ownerToken` (stored hashed on the server) and an `alias`. The room links are `<site>/?s=<roomId>` and `<site>/?r=<alias>`; `api/alias?name=` (Node) or `api.php?action=alias&name=` (PHP) says whether an alias is valid and free, or which room it opens. The owner changes it with a `set_alias` message.
 - The page talks to the server with JSON messages, over a WebSocket (`/ws`, Node) or by polling `api.php?action=sync` (PHP), which sends the page's queued messages and returns the ones waiting for it. Message types: `join`, `welcome`, `peer_joined`, `peer_left`, `announce`, `unannounce`, `file_added`, `file_removed`, `rename`, `signal`, and the owner's `remove_file`, `kick`, `close_room`.
 - Each download opens its own `RTCPeerConnection`. The receiver sends an offer through `signal`; the sender answers, then streams the file with back-pressure on `bufferedAmount` (pauses above 1 MiB, resumes below 256 KiB). The receiver confirms with `done`.
 - Rooms are deleted after 24 hours without anyone in them. The Node server keeps them in memory (a restart clears them); the PHP version keeps one locked file per room in `data/`.
@@ -145,6 +146,7 @@ location / {
 Code layout:
 
 - `server.js`: Node HTTP server, room state, WebSocket signaling.
+- `shared/words.json`: the English words used for default aliases.
 - `php/api.php`: the same for PHP hosting, with polling. `scripts/build-php.sh` builds the upload folder and zip in `dist/`.
 - `public/app.js`: the page (home, room, rendering). It asks `api.php` first and falls back to the Node server.
 - `public/poll-worker.js`: polling loop for the PHP backend, in a Web Worker.

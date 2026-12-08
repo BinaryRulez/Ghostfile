@@ -204,6 +204,38 @@ async function main() {
     await guest2.goto(link);
     await owner.waitForFunction(() => window.__ghostfile.state.peers.size === 3);
 
+    // Short link: a dictionary word by default, opens the same room.
+    const words = require('../shared/words.json');
+    const shortLink = await owner.inputValue('#alias-link');
+    const firstAlias = new URL(shortLink).searchParams.get('r');
+    assert.ok(words.includes(firstAlias), `default alias ${firstAlias}`);
+    assert.equal(await guest.inputValue('#alias-link'), shortLink, 'guests see the short link too');
+    assert.equal(await guest.isVisible('#edit-alias'), false, 'only the owner can change it');
+    const viaAlias = await newPage();
+    await viaAlias.goto(shortLink);
+    await owner.waitForFunction(() => window.__ghostfile.state.peers.size === 4);
+    // The owner changes it: a taken alias is refused, a free one is saved.
+    const otherRoom = await (await fetch(new URL(BACKEND === 'php' ? 'api.php?action=create' : 'api/rooms', base), { method: 'POST' })).json();
+    await owner.click('#edit-alias');
+    await owner.fill('#alias-input', otherRoom.alias);
+    await owner.waitForSelector('#alias-status.bad');
+    assert.equal(await owner.isDisabled('#alias-save'), true, 'taken alias cannot be saved');
+    await owner.fill('#alias-input', 'Movie-Night-42');
+    await owner.waitForSelector('#alias-status.ok');
+    await owner.click('#alias-save');
+    await guest.waitForFunction(() => document.getElementById('alias-link').value.endsWith('?r=movie-night-42'));
+    const viaNewAlias = await newPage();
+    await viaNewAlias.goto(new URL('?r=movie-night-42', base).href);
+    await owner.waitForFunction(() => window.__ghostfile.state.peers.size === 5);
+    const viaOldAlias = await newPage();
+    await viaOldAlias.goto(shortLink);
+    await viaOldAlias.waitForSelector('#fatal:not([hidden])');
+    await viaAlias.close();
+    await viaNewAlias.close();
+    await viaOldAlias.close();
+    await owner.waitForFunction(() => window.__ghostfile.state.peers.size === 3);
+    console.log(`ok - short link (${firstAlias} → movie-night-42)`);
+
     // Owner shares a file: it appears for both guests without being sent anywhere.
     await owner.setInputFiles('#file-input', filePath);
     await guest.waitForSelector('text=random.bin');

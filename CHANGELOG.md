@@ -2,6 +2,13 @@
 
 All notable changes to Ghostfile are listed here. Versions follow [Semantic Versioning](https://semver.org/).
 
+## [1.4.0] - 2026-12-08
+
+- **Short links.** Every room gets an alias, by default an English word (`…/?r=otter`), shown as a *Short link* above the full link. Both links open the same room.
+- The owner can change the alias (**Change**): availability is checked while typing (free, already used, or invalid), and the new short link replaces the old one for everyone in the room. The old alias is freed, and closing the room frees its alias too.
+- Aliases: 3 to 32 lowercase letters, digits and hyphens. Lookups are limited to 60 per minute per IP.
+- Note: a dictionary word is easy to guess, so a short link is less private than the full link. Use the full link, or a less obvious alias, for private rooms.
+
 ## [1.3.2] - 2026-12-07
 
 - On a Mac, "direct connection impossible" now explains the macOS 15+ setting that blocks it: System Settings › Privacy & Security › Local Network must allow the browser.

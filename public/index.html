@@ -40,9 +40,29 @@
     <!-- Room -->
     <section id="room" class="room" hidden>
       <div class="share card">
-        <div class="share-row">
-          <input id="room-link" class="link" readonly aria-label="Room link">
-          <button class="primary" id="copy-link" type="button" data-i18n="copy_link"></button>
+        <div class="share-line" id="alias-line" hidden>
+          <span class="share-label" data-i18n="alias_link"></span>
+          <div class="share-row">
+            <input id="alias-link" class="link" readonly aria-label="Short room link">
+            <button class="primary" type="button" data-copy="alias-link" data-i18n="copy_link"></button>
+            <button type="button" id="edit-alias" hidden data-i18n="edit_alias"></button>
+          </div>
+          <div class="alias-editor" id="alias-editor" hidden>
+            <div class="share-row">
+              <span class="alias-prefix muted" id="alias-prefix"></span>
+              <input id="alias-input" class="link" maxlength="32" spellcheck="false" autocomplete="off" autocapitalize="off" aria-label="Alias">
+              <button class="primary" type="button" id="alias-save" data-i18n="save" disabled></button>
+              <button class="ghost" type="button" id="alias-cancel" data-i18n="cancel"></button>
+            </div>
+            <p class="small" id="alias-status" role="status"></p>
+          </div>
+        </div>
+        <div class="share-line">
+          <span class="share-label" data-i18n="full_link"></span>
+          <div class="share-row">
+            <input id="room-link" class="link" readonly aria-label="Room link">
+            <button class="primary" id="copy-link" type="button" data-copy="room-link" data-i18n="copy_link"></button>
+          </div>
         </div>
         <p class="muted small" id="owner-note" hidden data-i18n="owner_note"></p>
         <p class="muted small" id="guest-note" hidden data-i18n="guest_note"></p>

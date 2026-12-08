@@ -220,3 +220,11 @@ button.nick {
   color: var(--text);
 }
 video::cue { font-size: 1.1em; background: rgba(0, 0, 0, 0.6); }
+.share-line + .share-line { margin-top: 0.75rem; }
+.share-label { display: block; font-size: 0.8rem; font-weight: 600; color: var(--muted); margin-bottom: 0.25rem; }
+.alias-editor { margin-top: 0.5rem; }
+.alias-prefix { align-self: center; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.85rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 45%; }
+#alias-status { margin: 0.35rem 0 0; min-height: 1.2em; }
+#alias-status.ok { color: var(--ok); }
+#alias-status.bad { color: var(--error); }
+.link.flash { border-color: var(--ok); box-shadow: 0 0 0 3px color-mix(in srgb, var(--ok) 25%, transparent); transition: box-shadow 0.3s; }

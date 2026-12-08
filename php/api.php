@@ -23,6 +23,7 @@ declare(strict_types=1);
 $GF = [
     'ice_servers' => [['urls' => ['stun:stun.l.google.com:19302', 'stun:stun.cloudflare.com:3478']]],
     'rooms_per_hour_per_ip' => 10,
+    'alias_lookups_per_minute' => 60,
     'peers_per_room' => 100,
     'files_per_peer' => 500,
     'peer_timeout' => 120,          // seconds without polling before someone counts as gone
@@ -167,6 +168,88 @@ function gf_with_room(string $roomId, callable $fn)
     }
 }
 
+// ---------------------------------------------------------------- aliases
+// A room alias is a second, easy-to-share name (?r=<alias>), stored as
+// data/aliases/<alias>.php holding the room id. An alias counts as taken only
+// while its room exists, is open and still uses it.
+
+function gf_normalize_alias($value): ?string
+{
+    if (!is_string($value)) return null;
+    $alias = strtolower(trim($value));
+    if (!preg_match('/^[a-z0-9][a-z0-9-]{1,30}[a-z0-9]$/', $alias) || strpos($alias, '--') !== false) return null;
+    return $alias;
+}
+
+function gf_alias_path(string $alias): string
+{
+    return gf_dir('aliases') . '/' . $alias . '.php';
+}
+
+/** Room id that $alias opens, or null if it is free. */
+function gf_alias_room(string $alias): ?string
+{
+    $entry = gf_load(gf_alias_path($alias));
+    if (!$entry || !isset($entry['roomId']) || !preg_match('/^[A-Za-z0-9]{1,40}$/', (string)$entry['roomId'])) return null;
+    $room = gf_load(gf_room_path($entry['roomId']));
+    if (!$room || !empty($room['closed']) || ($room['alias'] ?? null) !== $alias) return null;
+    return $entry['roomId'];
+}
+
+function gf_words(): array
+{
+    $words = @json_decode((string)@file_get_contents(__DIR__ . '/words.json'), true);
+    return is_array($words) && $words ? $words : ['room'];
+}
+
+/** A free dictionary word, or word-NN when many are taken. Call with the alias lock held. */
+function gf_pick_alias(): string
+{
+    $words = gf_words();
+    for ($i = 0; $i < 20; $i++) {
+        $word = $words[random_int(0, count($words) - 1)];
+        if (gf_alias_room($word) === null) return $word;
+    }
+    for (;;) {
+        $alias = $words[random_int(0, count($words) - 1)] . '-' . random_int(10, 999);
+        if (gf_alias_room($alias) === null) return $alias;
+    }
+}
+
+function gf_alias_lock(): string
+{
+    $lock = gf_lock(gf_dir('aliases') . '/all');
+    if ($lock === null) gf_busy();
+    return $lock;
+}
+
+function gf_release_alias(string $alias, string $roomId): void
+{
+    $entry = gf_load(gf_alias_path($alias));
+    if ($entry && ($entry['roomId'] ?? null) === $roomId) @unlink(gf_alias_path($alias));
+}
+
+function gf_rate_limit_lookups(): bool
+{
+    global $GF;
+    $path = gf_dir('limits') . '/lookups.php';
+    $lock = gf_lock($path);
+    if ($lock === null) gf_busy();
+    $data = gf_load($path) ?? [];
+    $now = time();
+    foreach ($data as $key => $stamps) {
+        $data[$key] = array_values(array_filter($stamps, function ($t) use ($now) { return $t > $now - 60; }));
+        if (!$data[$key]) unset($data[$key]);
+    }
+    $key = 'ip' . hash('sha256', gf_client_ip());
+    $recent = $data[$key] ?? [];
+    $allowed = count($recent) < $GF['alias_lookups_per_minute'];
+    if ($allowed) $data[$key] = array_merge($recent, [$now]);
+    gf_save($path, $data);
+    gf_unlock($lock);
+    return $allowed;
+}
+
 function gf_client_ip(): string
 {
     return (string)($_SERVER['REMOTE_ADDR'] ?? 'unknown');
@@ -216,6 +299,14 @@ function gf_garbage_collect(): void
         $room = gf_load($path);
         if ($room && !empty($room['closed']) && $age < $GF['closed_room_ttl']) continue;
         @unlink($path);
+    }
+    foreach (glob(gf_dir('aliases') . '/*.php') ?: [] as $path) {
+        if (substr($path, -8) === '.tmp.php') {
+            if ($now - (int)@filemtime($path) > 600) @unlink($path);
+            continue;
+        }
+        if ($now - (int)@filemtime($path) < 600) continue; // may be in the middle of a change
+        if (gf_alias_room(basename($path, '.php')) === null) @unlink($path);
     }
 }
 
@@ -390,6 +481,37 @@ function gf_handle(array &$room, string $peerId, array $msg): bool
             gf_remove_peer($room, $target);
             break;
 
+        case 'set_alias':
+            if (!$peer['isOwner']) {
+                gf_push($room, $peerId, gf_error('forbidden', 'Only the room owner can do that.'));
+                break;
+            }
+            $alias = gf_normalize_alias($msg['alias'] ?? null);
+            if ($alias === null) {
+                gf_push($room, $peerId, gf_error('alias_invalid', 'Use 3 to 32 letters, digits or hyphens.'));
+                break;
+            }
+            if ($alias === ($room['alias'] ?? null)) {
+                gf_push($room, $peerId, ['type' => 'alias_changed', 'alias' => $alias]);
+                break;
+            }
+            $lock = gf_alias_lock();
+            if (gf_alias_room($alias) !== null) {
+                gf_unlock($lock);
+                gf_push($room, $peerId, gf_error('alias_taken', 'This alias is already used by another room.'));
+                break;
+            }
+            if (!gf_save(gf_alias_path($alias), ['roomId' => $room['id']])) {
+                gf_unlock($lock);
+                gf_push($room, $peerId, gf_error('storage', 'Cannot save the alias.'));
+                break;
+            }
+            if (!empty($room['alias'])) gf_release_alias($room['alias'], $room['id']);
+            gf_unlock($lock);
+            $room['alias'] = $alias;
+            gf_broadcast($room, ['type' => 'alias_changed', 'alias' => $alias]);
+            break;
+
         case 'close_room':
             if (!$peer['isOwner']) {
                 gf_push($room, $peerId, gf_error('forbidden', 'Only the room owner can do that.'));
@@ -397,6 +519,7 @@ function gf_handle(array &$room, string $peerId, array $msg): bool
             }
             $room['closed'] = true;
             $room['closedAt'] = time();
+            if (!empty($room['alias'])) gf_release_alias($room['alias'], $room['id']);
             $room['peers'] = [];
             $room['files'] = [];
             $room['queues'] = [];
@@ -437,6 +560,17 @@ if ($action === 'config') {
     gf_reply(200, ['backend' => 'php', 'iceServers' => $GF['ice_servers']]);
 }
 
+if ($action === 'alias') {
+    // Is this alias valid and free? Which room does it open?
+    if (!gf_rate_limit_lookups()) gf_reply(429, ['error' => 'rate_limited']);
+    $alias = gf_normalize_alias($_GET['name'] ?? null);
+    if ($alias === null) gf_reply(200, ['valid' => false, 'available' => false]);
+    $roomId = gf_alias_room($alias);
+    gf_reply(200, $roomId === null
+        ? ['alias' => $alias, 'valid' => true, 'available' => true]
+        : ['alias' => $alias, 'valid' => true, 'available' => false, 'roomId' => $roomId]);
+}
+
 if ($method !== 'POST') gf_reply(405, gf_error('method_not_allowed', 'Use POST.'));
 
 switch ($action) {
@@ -448,8 +582,11 @@ switch ($action) {
             $path = gf_room_path($roomId);
         } while (is_file($path));
         $ownerToken = rtrim(strtr(base64_encode(random_bytes(16)), '+/', '-_'), '=');
+        $lock = gf_alias_lock();
+        $alias = gf_pick_alias();
         $room = [
             'id' => $roomId,
+            'alias' => $alias,
             'ownerTokenHash' => hash('sha256', $ownerToken),
             'createdAt' => time(),
             'closed' => false,
@@ -459,8 +596,10 @@ switch ($action) {
             'bans' => [],
             'kicked' => [],
         ];
-        if (!gf_save($path, $room)) gf_reply(500, gf_error('storage', 'Cannot write the room. Check that data/ is writable.'));
-        gf_reply(201, ['roomId' => $roomId, 'ownerToken' => $ownerToken]);
+        $saved = gf_save($path, $room) && gf_save(gf_alias_path($alias), ['roomId' => $roomId]);
+        gf_unlock($lock);
+        if (!$saved) gf_reply(500, gf_error('storage', 'Cannot write the room. Check that data/ is writable.'));
+        gf_reply(201, ['roomId' => $roomId, 'ownerToken' => $ownerToken, 'alias' => $alias]);
     }
 
     case 'join': {
@@ -496,6 +635,7 @@ switch ($action) {
             $welcome = [
                 'type' => 'welcome',
                 'roomId' => $room['id'],
+                'alias' => $room['alias'] ?? null,
                 'peerId' => $peerId,
                 'isOwner' => $isOwner,
                 'peers' => $peers,

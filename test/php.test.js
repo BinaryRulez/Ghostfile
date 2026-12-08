@@ -20,7 +20,8 @@ test.before(async () => {
   if (!hasPhp) return;
   dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ghostfile-php-'));
   fs.copyFileSync(path.join(__dirname, '..', 'php', 'api.php'), path.join(dir, 'api.php'));
-  fs.writeFileSync(path.join(dir, 'config.php'), "<?php return ['rooms_per_hour_per_ip' => 6, 'ice_servers' => []];\n");
+  fs.copyFileSync(path.join(__dirname, '..', 'shared', 'words.json'), path.join(dir, 'words.json'));
+  fs.writeFileSync(path.join(dir, 'config.php'), "<?php return ['rooms_per_hour_per_ip' => 8, 'ice_servers' => []];\n");
   const port = 20000 + Math.floor(Math.random() * 20000);
   php = spawn('php', ['-S', `127.0.0.1:${port}`, '-t', dir], {
     stdio: 'ignore',
@@ -140,6 +141,39 @@ test('concurrent requests never lose updates nor lose the room', opts, async () 
   }
   const late = await join(roomId);
   assert.equal(late.welcome.files.length, 60);
+});
+
+test('aliases: default word, lookup, change, release', opts, async () => {
+  const words = require('../shared/words.json');
+  const { roomId, ownerToken, alias } = await createRoom();
+  assert.ok(words.includes(alias) || /^[a-z]+-\d+$/.test(alias), alias);
+  const lookup = async (name) => (await fetch(`${base}api.php?action=alias&name=${encodeURIComponent(name)}`)).json();
+  assert.deepEqual(await lookup(alias), { alias, valid: true, available: false, roomId });
+  assert.deepEqual(await lookup('No Way'), { valid: false, available: false });
+  assert.equal((await lookup('Ghost-Party-2026')).available, true);
+
+  const owner = await join(roomId, { ownerToken });
+  assert.equal(owner.welcome.alias, alias);
+  const guest = await join(roomId);
+  let r = await sync(guest, [{ type: 'set_alias', alias: 'hacked' }]);
+  assert.ok(r.data.messages.some((m) => m.code === 'forbidden'));
+
+  r = await sync(owner, [{ type: 'set_alias', alias: 'Ghost-Party-2026' }]);
+  assert.ok(r.data.messages.some((m) => m.type === 'alias_changed' && m.alias === 'ghost-party-2026'));
+  assert.equal((await lookup('ghost-party-2026')).roomId, roomId);
+  assert.equal((await lookup(alias)).available, true, 'old alias released');
+
+  // Another room cannot take it.
+  const other = await createRoom();
+  const otherOwner = await join(other.roomId, { ownerToken: other.ownerToken });
+  r = await sync(otherOwner, [{ type: 'set_alias', alias: 'ghost-party-2026' }]);
+  assert.ok(r.data.messages.some((m) => m.code === 'alias_taken'));
+  r = await sync(otherOwner, [{ type: 'set_alias', alias: '-bad-' }]);
+  assert.ok(r.data.messages.some((m) => m.code === 'alias_invalid'));
+
+  // Closing the room frees its alias.
+  await sync(owner, [{ type: 'close_room' }]);
+  assert.equal((await lookup('ghost-party-2026')).available, true);
 });
 
 test('validation, unknown rooms, private data, rate limit', opts, async () => {

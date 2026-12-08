@@ -117,6 +117,24 @@
     return new URL(`./?s=${encodeURIComponent(roomId)}`, location.href).href;
   }
 
+  function aliasUrl(alias) {
+    return new URL(`./?r=${encodeURIComponent(alias)}`, location.href).href;
+  }
+
+  function normalizeAlias(value) {
+    const alias = String(value || '').trim().toLowerCase();
+    return /^[a-z0-9][a-z0-9-]{1,30}[a-z0-9]$/.test(alias) && !alias.includes('--') ? alias : null;
+  }
+
+  /** { valid, available, roomId? } for an alias, from the server. */
+  async function lookupAlias(alias) {
+    const { kind } = await backend();
+    const url = kind === 'php' ? `api.php?action=alias&name=${encodeURIComponent(alias)}` : `api/alias?name=${encodeURIComponent(alias)}`;
+    const res = await fetch(url, { cache: 'no-store' });
+    if (!res.ok) throw new Error(String(res.status));
+    return res.json();
+  }
+
   // ------------------------------------------------------------ home
 
   function initHome() {
@@ -158,6 +176,7 @@
     kind: 'ws',
     worker: null,
     pollAuth: null,
+    alias: null,
     player: null, // { file, receiver, blobUrl }
     streamingReady: null, // Promise<boolean>: service worker controls the page
   };
@@ -238,11 +257,17 @@
         state.isOwner = msg.isOwner;
         state.peers = new Map(msg.peers.map((p) => [p.peerId, p]));
         state.files = new Map(msg.files.map((f) => [f.fileId, f]));
+        state.alias = msg.alias || null;
         // After a reconnection, announce our files again.
         for (const [fileId, file] of state.myFiles) announce(fileId, file);
         renderShare();
         break;
       }
+      case 'alias_changed':
+        state.alias = msg.alias;
+        if (aliasEditor.saving) aliasEditor.done();
+        renderShare();
+        break;
       case 'peer_joined':
         state.peers.set(msg.peerId, { peerId: msg.peerId, nick: msg.nick, isOwner: msg.isOwner });
         break;
@@ -268,6 +293,7 @@
         break;
       case 'error':
         if (['room_not_found', 'room_closed', 'kicked', 'room_full'].includes(msg.code)) fatal(msg.code);
+        else if (msg.code === 'alias_taken' || msg.code === 'alias_invalid') aliasEditor.failed(msg.code);
         else console.warn('Ghostfile:', msg.code, msg.message);
         break;
       default:
@@ -572,6 +598,9 @@
 
   function renderShare() {
     $('room-link').value = roomUrl(state.roomId);
+    $('alias-line').hidden = !state.alias;
+    if (state.alias) $('alias-link').value = aliasUrl(state.alias);
+    $('edit-alias').hidden = !state.isOwner || !$('alias-editor').hidden;
     $('owner-note').hidden = !state.isOwner;
     $('guest-note').hidden = state.isOwner;
     $('close-room').hidden = !state.isOwner;
@@ -704,6 +733,78 @@
     renderPlayer();
   }
 
+  // ------------------------------------------------------------ alias editor
+
+  // The owner picks a new short link; availability is checked while typing.
+  const aliasEditor = {
+    timer: null,
+    seq: 0,
+    saving: false,
+    open() {
+      $('alias-prefix').textContent = aliasUrl('').replace(/^https?:\/\//, '');
+      $('alias-input').value = state.alias || '';
+      $('alias-editor').hidden = false;
+      $('edit-alias').hidden = true;
+      this.status('', '');
+      $('alias-save').disabled = true;
+      $('alias-input').focus();
+      $('alias-input').select();
+    },
+    close() {
+      clearTimeout(this.timer);
+      this.saving = false;
+      $('alias-editor').hidden = true;
+      renderShare();
+    },
+    status(text, kind) {
+      $('alias-status').textContent = text;
+      $('alias-status').className = `small ${kind || 'muted'}`;
+    },
+    changed() {
+      clearTimeout(this.timer);
+      $('alias-save').disabled = true;
+      const raw = $('alias-input').value;
+      const alias = normalizeAlias(raw);
+      if (!raw.trim()) return this.status('', '');
+      if (!alias) return this.status(t('alias_rules'), 'bad');
+      if (alias === state.alias) return this.status(t('alias_current'), 'muted');
+      this.status(t('alias_checking'), 'muted');
+      const seq = ++this.seq;
+      this.timer = setTimeout(async () => {
+        try {
+          const r = await lookupAlias(alias);
+          if (seq !== this.seq) return;
+          if (r.available) {
+            this.status(t('alias_available'), 'ok');
+            $('alias-save').disabled = false;
+          } else {
+            this.status(r.roomId === state.roomId ? t('alias_current') : t('alias_taken'), r.roomId === state.roomId ? 'muted' : 'bad');
+          }
+        } catch {
+          if (seq === this.seq) this.status(t('alias_check_failed'), 'bad');
+        }
+      }, 300);
+    },
+    save() {
+      const alias = normalizeAlias($('alias-input').value);
+      if (!alias || $('alias-save').disabled) return;
+      this.saving = true;
+      $('alias-save').disabled = true;
+      wsSend({ type: 'set_alias', alias });
+    },
+    done() {
+      this.close();
+      setStatus(null);
+      $('alias-link').classList.add('flash');
+      setTimeout(() => $('alias-link').classList.remove('flash'), 1200);
+    },
+    failed(code) {
+      this.saving = false;
+      if ($('alias-editor').hidden) return;
+      this.status(code === 'alias_taken' ? t('alias_taken') : t('alias_rules'), 'bad');
+    },
+  };
+
   // ------------------------------------------------------------ room setup
 
   function initNickEditor() {
@@ -782,18 +883,28 @@
     state.streamingReady = setupStreaming();
     $('player-close').addEventListener('click', closePlayer);
 
-    $('copy-link').addEventListener('click', async () => {
-      const link = $('room-link').value;
-      try {
-        await navigator.clipboard.writeText(link);
-      } catch {
-        $('room-link').select();
-        document.execCommand('copy');
-      }
-      $('copy-link').textContent = t('link_copied');
-      setTimeout(() => { $('copy-link').textContent = t('copy_link'); }, 2000);
+    for (const button of document.querySelectorAll('[data-copy]')) {
+      button.addEventListener('click', async () => {
+        const input = $(button.dataset.copy);
+        try {
+          await navigator.clipboard.writeText(input.value);
+        } catch {
+          input.select();
+          document.execCommand('copy');
+        }
+        button.textContent = t('link_copied');
+        setTimeout(() => { button.textContent = t('copy_link'); }, 2000);
+      });
+    }
+    for (const id of ['room-link', 'alias-link']) $(id).addEventListener('focus', (e) => e.target.select());
+    $('edit-alias').addEventListener('click', () => aliasEditor.open());
+    $('alias-cancel').addEventListener('click', () => aliasEditor.close());
+    $('alias-save').addEventListener('click', () => aliasEditor.save());
+    $('alias-input').addEventListener('input', () => aliasEditor.changed());
+    $('alias-input').addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') aliasEditor.save();
+      if (e.key === 'Escape') aliasEditor.close();
     });
-    $('room-link').addEventListener('focus', (e) => e.target.select());
     $('close-room').addEventListener('click', () => {
       if (window.confirm(t('close_room_confirm'))) wsSend({ type: 'close_room' });
     });
@@ -813,11 +924,22 @@
   // ------------------------------------------------------------ boot
 
   apply(document);
-  const roomParam = new URLSearchParams(location.search).get('s');
+  const params = new URLSearchParams(location.search);
+  const roomParam = params.get('s');
+  const aliasParam = params.get('r');
   const legacy = location.pathname.match(/\/s\/([A-Za-z0-9]{1,40})\/?$/);
   const roomId = roomParam || (legacy && legacy[1]);
-  if (roomId && /^[A-Za-z0-9]{1,40}$/.test(roomId)) initRoom(roomId);
-  else initHome();
+  if (roomId && /^[A-Za-z0-9]{1,40}$/.test(roomId)) {
+    initRoom(roomId);
+  } else if (aliasParam) {
+    // Short link: find the room it points to.
+    const alias = normalizeAlias(aliasParam);
+    (alias ? lookupAlias(alias) : Promise.resolve({}))
+      .then((r) => (r.roomId ? initRoom(r.roomId) : fatal('room_not_found')))
+      .catch(() => fatal('room_not_found'));
+  } else {
+    initHome();
+  }
 
   // Exposed for automated tests only.
   window.__ghostfile = { state, senders };

@@ -12,9 +12,11 @@ const crypto = require('node:crypto');
 const { WebSocketServer } = require('ws');
 
 const PUBLIC_DIR = path.join(__dirname, 'public');
+const WORDS = require('./shared/words.json');
 
 const LIMITS = {
   roomsPerHourPerIp: 10,
+  aliasLookupsPerMinute: 60,
   messagesPerSecond: 50,
   peersPerRoom: 100,
   filesPerPeer: 500,
@@ -72,6 +74,18 @@ function cleanString(value, maxLength) {
 
 const isShortId = (value) => typeof value === 'string' && /^[A-Za-z0-9_-]{1,40}$/.test(value);
 
+// Room aliases: a second, easy-to-share name for a room (?r=<alias>).
+// Lowercase letters, digits and inner hyphens, 3 to 32 characters.
+function normalizeAlias(value) {
+  if (typeof value !== 'string') return null;
+  const alias = value.trim().toLowerCase();
+  return /^[a-z0-9](?:[a-z0-9-]{1,30})[a-z0-9]$/.test(alias) && !alias.includes('--') ? alias : null;
+}
+
+function randomWord() {
+  return WORDS[crypto.randomInt(WORDS.length)];
+}
+
 function createServer(options = {}) {
   const trustProxy = options.trustProxy ?? process.env.TRUST_PROXY === '1';
   const iceServers = options.iceServers ?? parseIceServers(process.env.ICE_SERVERS) ?? DEFAULT_ICE_SERVERS;
@@ -82,6 +96,33 @@ function createServer(options = {}) {
   const rooms = new Map();
   const closedRooms = new Map(); // roomId -> closedAt
   const creationsByIp = new Map(); // ip -> [timestamps]
+  const aliases = new Map(); // alias -> roomId
+  const lookupsByIp = new Map(); // ip -> [timestamps]
+
+  function canLookUp(ip) {
+    const minuteAgo = now() - 60 * 1000;
+    const recent = (lookupsByIp.get(ip) || []).filter((t) => t > minuteAgo);
+    const allowed = recent.length < limits.aliasLookupsPerMinute;
+    if (allowed) recent.push(now());
+    lookupsByIp.set(ip, recent);
+    return allowed;
+  }
+
+  // A free dictionary word, or word-NN when many are taken.
+  function pickAlias() {
+    for (let i = 0; i < 20; i++) {
+      const word = randomWord();
+      if (!aliases.has(word)) return word;
+    }
+    for (;;) {
+      const alias = `${randomWord()}-${crypto.randomInt(10, 1000)}`;
+      if (!aliases.has(alias)) return alias;
+    }
+  }
+
+  function releaseAlias(room) {
+    if (room.alias && aliases.get(room.alias) === room.id) aliases.delete(room.alias);
+  }
 
   function clientIp(req) {
     if (trustProxy) {
@@ -108,8 +149,11 @@ function createServer(options = {}) {
     do id = randomId(10);
     while (rooms.has(id) || closedRooms.has(id));
     const ownerToken = crypto.randomBytes(16).toString('base64url'); // 128 bits
+    const alias = pickAlias();
+    aliases.set(alias, id);
     rooms.set(id, {
       id,
+      alias,
       ownerTokenHash: hashToken(ownerToken),
       createdAt: now(),
       emptySince: now(),
@@ -117,7 +161,7 @@ function createServer(options = {}) {
       files: new Map(), // fileId -> { fileId, name, size, mime, ownerPeerId }
       bans: new Map(), // clientId -> until
     });
-    return { roomId: id, ownerToken };
+    return { roomId: id, ownerToken, alias };
   }
 
   // ---------- HTTP ----------
@@ -161,6 +205,14 @@ function createServer(options = {}) {
       if (req.method !== 'POST') return sendJson(res, 405, { error: 'method_not_allowed' });
       if (!canCreateRoom(clientIp(req))) return sendJson(res, 429, { error: 'rate_limited' });
       return sendJson(res, 201, createRoom());
+    }
+    if (pathname === '/api/alias') {
+      // Is this alias valid and free? Which room does it open?
+      if (!canLookUp(clientIp(req))) return sendJson(res, 429, { error: 'rate_limited' });
+      const alias = normalizeAlias(url.searchParams.get('name'));
+      if (!alias) return sendJson(res, 200, { valid: false, available: false });
+      const roomId = aliases.get(alias);
+      return sendJson(res, 200, roomId ? { alias, valid: true, available: false, roomId } : { alias, valid: true, available: true });
     }
     if (pathname === '/api/config') {
       return sendJson(res, 200, { iceServers });
@@ -230,6 +282,7 @@ function createServer(options = {}) {
 
   function closeRoom(room) {
     rooms.delete(room.id);
+    releaseAlias(room);
     closedRooms.set(room.id, now());
     for (const peer of room.peers.values()) {
       error(peer.ws, 'room_closed', 'The owner closed this room.');
@@ -284,6 +337,7 @@ function createServer(options = {}) {
         send(ws, {
           type: 'welcome',
           roomId: room.id,
+          alias: room.alias,
           peerId: peer.id,
           isOwner,
           peers: [...room.peers.values()].map(publicPeer),
@@ -344,6 +398,18 @@ function createServer(options = {}) {
           target.ws.close(4003, 'kicked');
           return;
         }
+        case 'set_alias': {
+          if (!peer.isOwner) return error(ws, 'forbidden', 'Only the room owner can do that.');
+          const alias = normalizeAlias(msg.alias);
+          if (!alias) return error(ws, 'alias_invalid', 'Use 3 to 32 letters, digits or hyphens.');
+          if (alias === room.alias) return send(ws, { type: 'alias_changed', alias });
+          if (aliases.has(alias)) return error(ws, 'alias_taken', 'This alias is already used by another room.');
+          releaseAlias(room);
+          room.alias = alias;
+          aliases.set(alias, room.id);
+          broadcast(room, { type: 'alias_changed', alias });
+          return;
+        }
         case 'close_room': {
           if (!peer.isOwner) return error(ws, 'forbidden', 'Only the room owner can do that.');
           const closing = room;
@@ -379,10 +445,16 @@ function createServer(options = {}) {
   const cleanup = setInterval(() => {
     const t = now();
     for (const room of rooms.values()) {
-      if (room.peers.size === 0 && room.emptySince && t - room.emptySince > limits.emptyRoomTtlMs) rooms.delete(room.id);
+      if (room.peers.size === 0 && room.emptySince && t - room.emptySince > limits.emptyRoomTtlMs) {
+        rooms.delete(room.id);
+        releaseAlias(room);
+      }
       for (const [clientId, until] of room.bans) if (until <= t) room.bans.delete(clientId);
     }
     for (const [id, closedAt] of closedRooms) if (t - closedAt > 7 * limits.emptyRoomTtlMs) closedRooms.delete(id);
+    for (const [ip, stamps] of lookupsByIp) {
+      if (!stamps.some((s) => s > t - 60 * 1000)) lookupsByIp.delete(ip);
+    }
     for (const [ip, stamps] of creationsByIp) {
       const recent = stamps.filter((s) => s > t - 60 * 60 * 1000);
       if (recent.length) creationsByIp.set(ip, recent); else creationsByIp.delete(ip);
@@ -410,7 +482,7 @@ function parseIceServers(value) {
   }
 }
 
-module.exports = { createServer, randomId, LIMITS };
+module.exports = { createServer, randomId, normalizeAlias, LIMITS };
 
 if (require.main === module) {
   const port = Number(process.env.PORT) || 3000;

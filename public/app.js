@@ -385,16 +385,15 @@
       if (receiver && receiver.streamId === m.streamId) receiver.request(m.start, m.end, e.ports[0]);
       else e.ports[0].postMessage({ error: 'gone' });
     });
-    return navigator.serviceWorker.register('sw.js').then(() => {
+    // Never wait more than 5 s: a blocked or stuck registration means "no streaming".
+    const ready = navigator.serviceWorker.register('sw.js').then(() => {
       if (navigator.serviceWorker.controller) return true;
       return new Promise((resolve) => {
-        const timer = setTimeout(() => resolve(false), 4000);
-        navigator.serviceWorker.addEventListener('controllerchange', () => {
-          clearTimeout(timer);
-          resolve(true);
-        });
+        navigator.serviceWorker.addEventListener('controllerchange', () => resolve(true));
       });
     }).catch(() => false);
+    const timeout = new Promise((resolve) => setTimeout(() => resolve(false), 5000));
+    return Promise.race([ready, timeout]).then((ok) => ok && !!navigator.serviceWorker.controller);
   }
 
   // A fresh <video> for each file: text tracks and audio routing belong to one element.

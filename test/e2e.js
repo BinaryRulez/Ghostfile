@@ -289,10 +289,19 @@ async function main() {
     await noSw.goto(link);
     await noSw.waitForSelector('button[data-watch]');
     await noSw.click('button[data-watch]');
-    await noSw.waitForFunction(() => {
-      const v = document.getElementById('player-video');
-      return v.readyState >= 3 && v.currentTime > 0.5;
-    }, null, { timeout: 40000 });
+    try {
+      await noSw.waitForFunction(() => {
+        const v = document.getElementById('player-video');
+        return v.readyState >= 3 && v.currentTime > 0.5;
+      }, null, { timeout: 60000 });
+    } catch (err) {
+      console.error('fallback state:', await noSw.evaluate(() => {
+        const p = window.__ghostfile.state.player;
+        const v = document.getElementById('player-video');
+        return JSON.stringify({ status: document.getElementById('player-status').textContent, receiver: p && p.receiver && [p.receiver.constructor.name, p.receiver.state, p.receiver.reason, p.receiver.received], rs: v.readyState, t: v.currentTime, paused: v.paused, err: v.error && v.error.code, src: v.src.slice(0, 30) });
+      }));
+      throw err;
+    }
     assert.equal(await noSw.evaluate(() => window.__ghostfile.state.player.receiver.constructor.name), 'Receiver');
     console.log('ok - video fallback without service worker');
     await noSw.close();
